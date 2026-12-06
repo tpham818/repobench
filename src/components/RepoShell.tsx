@@ -1,0 +1,1151 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api } from '../api';
+import type {
+  ActionResult,
+  Branch,
+  Commit,
+  DiffPart,
+  FileStatus,
+  HunkMode,
+  Identity,
+  Notify,
+  Remote,
+  SelectedFile,
+  Stash,
+  Status,
+  Tag,
+  View,
+} from '../types';
+import { basename, pluralize } from '../util';
+import { BranchMenu } from './BranchMenu';
+import { HistoryView } from './HistoryView';
+import { RepoSidebar } from './RepoSidebar';
+import { StashesView } from './StashesView';
+import { Toolbar } from './Toolbar';
+import { WorkingCopy } from './WorkingCopy';
+import { WorkingDiff } from './WorkingDiff';
+
+const EMPTY_IDENTITY: Identity = { name: '', email: '' };
+
+export function RepoShell({
+  repoPath,
+  view,
+  branchName,
+  isMac,
+  canBack,
+  canForward,
+  notify,
+  onBack,
+  onForward,
+  onHome,
+  onView,
+  onSelectBranch,
+  onAddRepo,
+}: {
+  repoPath: string;
+  view: View;
+  branchName?: string;
+  isMac: boolean;
+  canBack: boolean;
+  canForward: boolean;
+  notify: Notify;
+  onBack: () => void;
+  onForward: () => void;
+  onHome: () => void;
+  onView: (view: View) => void;
+  onSelectBranch: (branchName: string) => void;
+  onAddRepo: () => void;
+}) {
+  const [status, setStatus] = useState<Status | null>(null);
+  const [branches, setBranches] = useState<Branch[]>([]);
+  const [commits, setCommits] = useState<Commit[]>([]);
+  const [branchCommits, setBranchCommits] = useState<Commit[]>([]);
+  const [stashes, setStashes] = useState<Stash[]>([]);
+  const [tags, setTags] = useState<Tag[]>([]);
+  const [remotes, setRemotes] = useState<Remote[]>([]);
+  const [identity, setIdentity] = useState<Identity>(EMPTY_IDENTITY);
+
+  const [tick, setTick] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+
+  const [selectedFile, setSelectedFile] = useState<SelectedFile | null>(null);
+  const [selectedCommit, setSelectedCommit] = useState<string | null>(null);
+  const [selectedStash, setSelectedStash] = useState<string | null>(null);
+
+  const [workingParts, setWorkingParts] = useState<DiffPart[]>([]);
+  const [workingLoading, setWorkingLoading] = useState(false);
+  const [commitDiff, setCommitDiff] = useState('');
+  const [commitLoading, setCommitLoading] = useState(false);
+  const [stashDiff, setStashDiff] = useState('');
+  const [stashLoading, setStashLoading] = useState(false);
+
+  const [subject, setSubject] = useState('');
+  const [body, setBody] = useState('');
+  const [amend, setAmend] = useState(false);
+  const [signOff, setSignOff] = useState(false);
+  const [mergeTarget, setMergeTarget] = useState<Branch | null>(null);
+  const [mergeSquash, setMergeSquash] = useState(false);
+  const [mergeNoFastForward, setMergeNoFastForward] = useState(false);
+  const [mergeCommit, setMergeCommit] = useState(true);
+  const [branchPromptOpen, setBranchPromptOpen] = useState(false);
+  const [newBranchName, setNewBranchName] = useState('');
+  const [newBranchParent, setNewBranchParent] = useState('');
+  const [newBranchCheckout, setNewBranchCheckout] = useState(true);
+  const [deleteBranchTarget, setDeleteBranchTarget] = useState<Branch | null>(null);
+  const [deleteRemoteBranch, setDeleteRemoteBranch] = useState(false);
+  const [forceDeleteBranch, setForceDeleteBranch] = useState(false);
+  const [stashPromptOpen, setStashPromptOpen] = useState(false);
+  const [stashMessage, setStashMessage] = useState('');
+  const [stashIncludeUntracked, setStashIncludeUntracked] = useState(true);
+  const [stashApplyTarget, setStashApplyTarget] = useState<Stash | null>(null);
+  const [stashRestoreIndex, setStashRestoreIndex] = useState(false);
+  const [stashDeleteAfter, setStashDeleteAfter] = useState(false);
+
+  const [branchAnchor, setBranchAnchor] = useState<{ x: number; y: number } | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const [nextStatus, nextBranches, nextCommits, nextStashes, nextTags, nextRemotes, nextIdentity] =
+        await Promise.all([
+          api.status(repoPath),
+          api.branches(repoPath),
+          api.log(repoPath, 300),
+          api.stashList(repoPath),
+          api.tags(repoPath),
+          api.remotes(repoPath),
+          api.identity(repoPath),
+        ]);
+      setStatus(nextStatus);
+      setBranches(nextBranches);
+      setCommits(nextCommits);
+      setStashes(nextStashes);
+      setTags(nextTags);
+      setRemotes(nextRemotes);
+      setIdentity(nextIdentity);
+    } catch (error: any) {
+      notify('err', error?.message || String(error));
+    } finally {
+      setLoading(false);
+    }
+  }, [repoPath, notify]);
+
+  useEffect(() => {
+    refresh();
+  }, [refresh, tick]);
+
+  // Poll the working tree so external edits show up without a manual refresh.
+  const quietRefreshBusy = useRef(false);
+  const refreshStatusQuiet = useCallback(async () => {
+    if (quietRefreshBusy.current) return;
+    quietRefreshBusy.current = true;
+    try {
+      const [nextStatus, nextStashes] = await Promise.all([
+        api.status(repoPath),
+        api.stashList(repoPath),
+      ]);
+      setStatus((prev) =>
+        prev && JSON.stringify(prev) === JSON.stringify(nextStatus) ? prev : nextStatus,
+      );
+      setStashes((prev) =>
+        JSON.stringify(prev) === JSON.stringify(nextStashes) ? prev : nextStashes,
+      );
+    } catch {
+      /* ignore transient errors while the repo is changing */
+    } finally {
+      quietRefreshBusy.current = false;
+    }
+  }, [repoPath]);
+
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState === 'visible') refreshStatusQuiet();
+    };
+    const interval = window.setInterval(tick, 2000);
+    window.addEventListener('focus', tick);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', tick);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [refreshStatusQuiet]);
+
+  useEffect(() => {
+    if (!status) return;
+    if (selectedFile && status.files.some((file) => file.path === selectedFile.path)) return;
+    const first = status.files[0];
+    setSelectedFile(first ? { path: first.path, untracked: first.untracked } : null);
+  }, [status]);
+
+  useEffect(() => {
+    if (view !== 'branch' || !branchName) {
+      setBranchCommits([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .log(repoPath, 300, branchName)
+      .then((list) => {
+        if (!cancelled) setBranchCommits(list);
+      })
+      .catch((error: any) => {
+        if (!cancelled) notify('err', error?.message || String(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, branchName, repoPath, tick, notify]);
+
+  useEffect(() => {
+    if (view !== 'history' && view !== 'branch') return;
+    const list = view === 'branch' ? branchCommits : commits;
+    if (list.length === 0) {
+      setSelectedCommit(null);
+      return;
+    }
+    if (selectedCommit && list.some((commit) => commit.hash === selectedCommit)) return;
+    setSelectedCommit(list[0].hash);
+  }, [view, commits, branchCommits, selectedCommit]);
+
+  useEffect(() => {
+    if (stashes.length === 0) {
+      setSelectedStash(null);
+      return;
+    }
+    if (selectedStash && stashes.some((stash) => stash.ref === selectedStash)) return;
+    setSelectedStash(stashes[0].ref);
+  }, [stashes, selectedStash]);
+
+  useEffect(() => {
+    if (view !== 'working' || !selectedFile) {
+      setWorkingParts([]);
+      return;
+    }
+    let cancelled = false;
+    setWorkingLoading(true);
+    api
+      .fileDiff(repoPath, selectedFile.path, selectedFile.untracked)
+      .then((result) => {
+        if (!cancelled) setWorkingParts(result.parts);
+      })
+      .catch((error: any) => {
+        if (!cancelled) notify('err', error?.message || String(error));
+      })
+      .finally(() => {
+        if (!cancelled) setWorkingLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, selectedFile, repoPath, tick, notify, status]);
+
+  useEffect(() => {
+    const active = view === 'branch' ? branchCommits : commits;
+    if (
+      (view !== 'history' && view !== 'branch') ||
+      !selectedCommit ||
+      !active.some((commit) => commit.hash === selectedCommit)
+    ) {
+      setCommitDiff('');
+      return;
+    }
+    let cancelled = false;
+    setCommitLoading(true);
+    api
+      .commitDiff(repoPath, selectedCommit)
+      .then((result) => {
+        if (cancelled) return;
+        if (!result.ok) notify('err', result.message || 'Could not load commit');
+        setCommitDiff(result.ok ? result.diff : '');
+      })
+      .catch((error: any) => {
+        if (!cancelled) notify('err', error?.message || String(error));
+      })
+      .finally(() => {
+        if (!cancelled) setCommitLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, selectedCommit, commits, branchCommits, repoPath, tick, notify]);
+
+  useEffect(() => {
+    if (view !== 'stashes' || !selectedStash) {
+      setStashDiff('');
+      return;
+    }
+    let cancelled = false;
+    setStashLoading(true);
+    api
+      .stashDiff(repoPath, selectedStash)
+      .then((result) => {
+        if (cancelled) return;
+        if (!result.ok) notify('err', result.message || 'Could not load stash');
+        setStashDiff(result.ok ? result.diff : '');
+      })
+      .catch((error: any) => {
+        if (!cancelled) notify('err', error?.message || String(error));
+      })
+      .finally(() => {
+        if (!cancelled) setStashLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [view, selectedStash, repoPath, tick, notify]);
+
+  const run = useCallback(
+    async (
+      fn: () => Promise<ActionResult>,
+      okMessage?: string,
+      options?: { silentError?: boolean },
+    ): Promise<ActionResult> => {
+      setBusy(true);
+      try {
+        const result = await fn();
+        if (!result || result.ok === false) {
+          if (!options?.silentError) {
+            notify('err', (result && result.message && result.message.trim()) || 'Command failed');
+          }
+        } else if (okMessage) {
+          notify('ok', okMessage);
+        }
+        setTick((value) => value + 1);
+        return result;
+      } catch (error: any) {
+        notify('err', error?.message || String(error));
+        return { ok: false, message: String(error) };
+      } finally {
+        setBusy(false);
+      }
+    },
+    [notify],
+  );
+
+  const commitMessage = [subject.trim(), body.trim()].filter(Boolean).join('\n\n');
+
+  const handleCommit = async () => {
+    const result = await run(
+      () => api.commit(repoPath, commitMessage, amend, signOff),
+      amend ? 'Amended commit' : 'Committed',
+    );
+    if (result.ok) {
+      setSubject('');
+      setBody('');
+      setAmend(false);
+      setSignOff(false);
+    }
+  };
+
+  const handleToggleStage = (file: FileStatus) => {
+    const staged = !file.untracked && file.type !== 'unmerged' && file.index !== '.';
+    run(() => (staged ? api.unstage(repoPath, [file.path]) : api.stage(repoPath, [file.path])));
+  };
+
+  const handleDiscard = (files: FileStatus[]) => {
+    if (!window.confirm(`Discard ${pluralize(files.length, 'file')}? This cannot be undone.`)) {
+      return;
+    }
+    run(
+      () =>
+        api.discard(
+          repoPath,
+          files.map((file) => ({
+            path: file.path,
+            untracked: file.untracked,
+            index: file.index,
+          })),
+        ),
+      'Changes discarded',
+    );
+  };
+
+  const handleAmendToggle = (next: boolean) => {
+    setAmend(next);
+    if (next && !subject.trim() && commits[0]) {
+      setSubject(commits[0].subject);
+      setBody(commits[0].body);
+    }
+  };
+
+  const handleHunk = (patch: string, mode: HunkMode) => {
+    run(
+      () => api.applyHunk(repoPath, patch, mode),
+      mode === 'stage' ? 'Chunk staged' : mode === 'unstage' ? 'Chunk unstaged' : 'Chunk discarded',
+    );
+  };
+
+  const openStashPrompt = () => {
+    if ((status?.files.length ?? 0) === 0) {
+      notify('err', 'No local changes to stash.');
+      return;
+    }
+    const branchLabel = status?.detached ? 'detached HEAD' : status?.branch || 'current branch';
+    setStashMessage(`WIP on ${branchLabel}`);
+    setStashPromptOpen(true);
+  };
+
+  const confirmStashSave = async () => {
+    if (!stashMessage.trim() || busy) return;
+    const result = await run(
+      () => api.stashSave(repoPath, stashMessage.trim(), stashIncludeUntracked),
+      'Changes stashed',
+    );
+    if (result.ok) {
+      setStashPromptOpen(false);
+      setStashMessage('');
+    }
+  };
+
+  const handleCheckout = (branch: Branch) => {
+    if ((status?.files.length ?? 0) > 0) {
+      const confirmed = window.confirm(
+        `Check out "${branch.name}" with uncommitted changes? Git may carry them to the new branch or refuse the checkout.`,
+      );
+      if (!confirmed) return;
+    }
+    run(() => api.checkout(repoPath, branch.name, branch.remote), `Checked out ${branch.name}`);
+  };
+
+  const handleMerge = (branch: Branch) => {
+    setMergeTarget(branch);
+    setMergeSquash(false);
+    setMergeNoFastForward(false);
+    setMergeCommit(true);
+  };
+
+  const confirmMerge = async () => {
+    if (!mergeTarget || busy) return;
+    const target = mergeTarget;
+    const result = await run(
+      () =>
+        api.merge(repoPath, target.name, {
+          squash: mergeSquash,
+          noFastForward: mergeNoFastForward,
+          commit: mergeCommit,
+        }),
+      mergeSquash
+        ? mergeCommit
+          ? 'Merged and committed'
+          : 'Merge applied'
+        : 'Merged',
+    );
+    if (result.ok) setMergeTarget(null);
+  };
+
+  const handleDeleteBranch = (branch: Branch) => {
+    setDeleteBranchTarget(branch);
+    setDeleteRemoteBranch(false);
+    setForceDeleteBranch(false);
+  };
+
+  const confirmDeleteBranch = async () => {
+    if (!deleteBranchTarget || busy) return;
+    const target = deleteBranchTarget;
+    const result = await run(
+      () =>
+        api.deleteBranch(repoPath, target.name, {
+          deleteRemote: deleteRemoteBranch,
+          force: forceDeleteBranch,
+        }),
+      `Deleted ${target.name}`,
+    );
+    if (result.ok) setDeleteBranchTarget(null);
+  };
+
+  const openCreateBranch = () => {
+    setNewBranchName('');
+    setNewBranchParent(status?.branch || branches.find((item) => !item.remote)?.name || 'HEAD');
+    setNewBranchCheckout(true);
+    setBranchPromptOpen(true);
+  };
+
+  const confirmCreateBranch = async () => {
+    if (!newBranchName.trim() || busy) return;
+    const result = await run(
+      () =>
+        api.createBranchAt(repoPath, newBranchName.trim(), newBranchParent, {
+          checkout: newBranchCheckout,
+        }),
+      `Created ${newBranchName.trim()}`,
+    );
+    if (result.ok) setBranchPromptOpen(false);
+  };
+
+  const handleEditMessage = (hash: string, message: string) =>
+    run(() => api.editCommitMessage(repoPath, hash, message), 'Commit message updated');
+
+  const handleSquashRange = (oldest: string, newest: string, message: string) =>
+    run(() => api.squashRange(repoPath, oldest, newest, message), 'Commits squashed');
+
+  const handleReset = (hash: string, mode: 'soft' | 'mixed' | 'hard') => {
+    if (
+      mode === 'hard' &&
+      !window.confirm('Hard reset will discard all local changes after this commit. Continue?')
+    ) {
+      return;
+    }
+    run(() => api.resetToCommit(repoPath, hash, mode), `Reset HEAD (${mode})`);
+  };
+
+  const handleRevert = (hashes: string[], autoCommit: boolean) => {
+    run(
+      () => api.revertCommits(repoPath, hashes, { autoCommit }),
+      autoCommit ? 'Commit reverted' : 'Revert applied to the working copy',
+    );
+  };
+
+  const handleUndoCommit = () => {
+    if (!window.confirm('Undo the last commit? Its changes will remain staged.')) return;
+    run(() => api.undoLastCommit(repoPath), 'Last commit undone');
+  };
+
+  const handleCreateTag = (name: string) =>
+    run(() => api.createTagAt(repoPath, name, 'HEAD'), `Created tag ${name}`);
+
+  const handleDeleteTag = (name: string) => {
+    if (!window.confirm(`Delete tag "${name}"?`)) return;
+    run(() => api.deleteTag(repoPath, name), `Deleted tag ${name}`);
+  };
+
+  const handleAddRemote = (name: string, url: string) =>
+    run(() => api.addRemote(repoPath, name, url), `Added remote ${name}`);
+
+  const handleRemoveRemote = (name: string) => {
+    if (!window.confirm(`Remove remote "${name}"?`)) return;
+    run(() => api.removeRemote(repoPath, name), `Removed remote ${name}`);
+  };
+
+  const handleSetRemoteUrl = (name: string, url: string) =>
+    run(() => api.setRemoteUrl(repoPath, name, url), `Updated remote ${name}`);
+
+  const handleStashApply = (stash: Stash) => {
+    setStashApplyTarget(stash);
+    setStashRestoreIndex(false);
+    setStashDeleteAfter(false);
+  };
+
+  const confirmStashApply = async () => {
+    if (!stashApplyTarget || busy) return;
+    const target = stashApplyTarget;
+    const result = await run(
+      () =>
+        api.stashApply(repoPath, target.ref, {
+          restoreIndex: stashRestoreIndex,
+          deleteAfter: stashDeleteAfter,
+        }),
+      stashDeleteAfter ? `Applied and deleted ${target.ref}` : `Applied ${target.ref}`,
+    );
+    if (result.ok) setStashApplyTarget(null);
+  };
+
+  const handleStashDrop = (stash: Stash) => {
+    if (!window.confirm(`Delete ${stash.ref}? This cannot be undone.`)) return;
+    run(() => api.stashDrop(repoPath, stash.ref), `Deleted ${stash.ref}`);
+  };
+
+  const handlePush = useCallback(async () => {
+    const first = await run(() => api.push(repoPath), undefined, { silentError: true });
+    if (first.ok) {
+      notify('ok', 'Pushed');
+      return;
+    }
+
+    const rejectedBecauseDiverged = /non-fast-forward|rejected|fetch first|failed to push some refs/i.test(
+      first.message,
+    );
+
+    if (rejectedBecauseDiverged) {
+      const confirmed = window.confirm(
+        'Push was rejected because the remote has commits you do not have.\n\nForce push with lease? This overwrites the remote branch, but only if it has not changed since your last fetch.',
+      );
+      if (confirmed) {
+        await run(() => api.forcePush(repoPath), 'Force pushed');
+        return;
+      }
+    }
+
+    notify('err', first.message || 'Push failed');
+  }, [run, notify, repoPath]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
+      const element = event.target instanceof Element ? (event.target as HTMLElement) : null;
+      const typing =
+        element &&
+        (element.tagName === 'INPUT' ||
+          element.tagName === 'TEXTAREA' ||
+          element.tagName === 'SELECT' ||
+          element.isContentEditable);
+      if (typing) return;
+
+      const meta = event.metaKey || event.ctrlKey;
+
+      if (meta && !event.shiftKey && !event.altKey) {
+        if (event.key === '1') {
+          event.preventDefault();
+          onView('working');
+          return;
+        }
+        if (event.key === '2') {
+          event.preventDefault();
+          onView('history');
+          return;
+        }
+        if (event.key === '3') {
+          event.preventDefault();
+          onView('stashes');
+          return;
+        }
+      }
+
+      if (meta && event.shiftKey && !event.altKey) {
+        const key = event.key.toLowerCase();
+        if (key === 'f') {
+          event.preventDefault();
+          run(() => api.fetch(repoPath), 'Fetched');
+          return;
+        }
+        if (key === 'p') {
+          event.preventDefault();
+          run(() => api.pull(repoPath), 'Pulled');
+          return;
+        }
+        if (key === 'u') {
+          event.preventDefault();
+          handlePush();
+          return;
+        }
+        if (key === 'e') {
+          event.preventDefault();
+          run(() => api.stageAll(repoPath), 'Staged all changes');
+          return;
+        }
+        if (event.key === 'Backspace' && view === 'working' && selectedFile) {
+          event.preventDefault();
+          const file = status?.files.find((item) => item.path === selectedFile.path);
+          if (file) handleDiscard([file]);
+          return;
+        }
+      }
+
+      if (meta && event.shiftKey && event.altKey && event.key.toLowerCase() === 'e') {
+        event.preventDefault();
+        run(() => api.unstageAll(repoPath), 'Unstaged all changes');
+        return;
+      }
+
+      if (event.code === 'Space' && view === 'working' && selectedFile) {
+        const interactive = element?.closest(
+          'button, a, input, textarea, select, [contenteditable="true"]',
+        );
+        if (interactive) return;
+        event.preventDefault();
+        const file = status?.files.find((item) => item.path === selectedFile.path);
+        if (file) handleToggleStage(file);
+      }
+    };
+
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [view, selectedFile, status, repoPath, run, onView, handlePush]);
+
+  const branch = status?.detached ? 'detached HEAD' : status?.branch || '…';
+  const branchInfo = branchName ? branches.find((item) => item.name === branchName) : null;
+  const commitCount = (count: number) => `${count} Commit${count === 1 ? '' : 's'}`;
+  const subtitle =
+    view === 'working'
+      ? `Working Copy (${branch}${status?.files.length ? ` — ${pluralize(status.files.length, 'Changed File')}` : ''})`
+      : view === 'history'
+        ? `${branch} (${commitCount(commits.length)})`
+        : view === 'branch'
+          ? `${branchName || branch} (${commitCount(branchCommits.length)})`
+          : `Stashes (${stashes.length} Stash${stashes.length === 1 ? '' : 'es'})`;
+
+  return (
+    <div className="shell">
+      <Toolbar
+        isMac={isMac}
+        mode="repo"
+        title={basename(repoPath)}
+        subtitle={subtitle}
+        canBack={canBack}
+        canForward={canForward}
+        busy={busy}
+        onBack={onBack}
+        onForward={onForward}
+        onHome={onHome}
+        onRefresh={() => setTick((value) => value + 1)}
+        onFetch={() => run(() => api.fetch(repoPath), 'Fetched')}
+        onPull={() => run(() => api.pull(repoPath), 'Pulled')}
+        onPush={handlePush}
+        onSync={() => run(() => api.sync(repoPath), 'Synced')}
+        onStash={openStashPrompt}
+        canStash={(status?.files.length ?? 0) > 0}
+        onOpenFolder={() => api.openFolder(repoPath)}
+      />
+
+      <div className="shell-body">
+        <RepoSidebar
+          view={view}
+          status={status}
+          branches={branches}
+          stashes={stashes}
+          tags={tags}
+          remotes={remotes}
+          busy={busy}
+          selectedBranch={view === 'branch' ? branchName ?? null : null}
+          onView={onView}
+          onSelectBranch={(branchItem) => onSelectBranch(branchItem.name)}
+          onBranchMenu={(branchItem, anchor) => setBranchAnchor(anchor)}
+          onRequestCreateBranch={openCreateBranch}
+          onCreateTag={handleCreateTag}
+          onDeleteTag={handleDeleteTag}
+          onAddRemote={handleAddRemote}
+          onRemoveRemote={handleRemoveRemote}
+          onSetRemoteUrl={handleSetRemoteUrl}
+          onAddRepo={onAddRepo}
+          onOpenFolder={() => api.openFolder(repoPath)}
+        />
+
+        {loading && !status ? (
+          <div className="loading-state">
+            <span className="spinner" />
+            <span>Loading {basename(repoPath)}…</span>
+          </div>
+        ) : view === 'working' ? (
+          <div className="view-split">
+            <WorkingCopy
+              status={status}
+              identity={identity}
+              selectedFile={selectedFile}
+              subject={subject}
+              body={body}
+              amend={amend}
+              busy={busy}
+              onSelectFile={setSelectedFile}
+              onSubject={setSubject}
+              onBody={setBody}
+              onAmend={handleAmendToggle}
+              signOff={signOff}
+              onSignOff={setSignOff}
+              onCommit={handleCommit}
+              onToggleStage={handleToggleStage}
+              onStageAll={() => run(() => api.stageAll(repoPath))}
+              onUnstageAll={() => run(() => api.unstageAll(repoPath))}
+              onDiscard={handleDiscard}
+              onBranchMenu={setBranchAnchor}
+            />
+            <WorkingDiff
+              parts={workingParts}
+              filePath={selectedFile?.path ?? null}
+              untracked={selectedFile?.untracked ?? false}
+              loading={workingLoading}
+              busy={busy}
+              onHunkAction={handleHunk}
+            />
+          </div>
+        ) : view === 'branch' ? (
+          <HistoryView
+            context="branch"
+            commits={branchCommits}
+            branchLabel={branchName || branch}
+            upstreamLabel={branchInfo?.upstream || 'No Tracking'}
+            selectedCommit={selectedCommit}
+            diff={commitDiff}
+            diffLoading={commitLoading}
+            busy={busy}
+            dirty={(status?.files.length ?? 0) > 0}
+            canRewrite={branchName === status?.branch}
+            notify={notify}
+            onSelect={setSelectedCommit}
+            onSquash={handleSquashRange}
+            onEditMessage={handleEditMessage}
+            onReset={handleReset}
+            onRevert={handleRevert}
+            onUndoCommit={handleUndoCommit}
+            onBranchMenu={setBranchAnchor}
+          />
+        ) : view === 'history' ? (
+          <HistoryView
+            context="history"
+            commits={commits}
+            branchLabel={branch}
+            upstreamLabel={status?.upstream || 'No Tracking'}
+            selectedCommit={selectedCommit}
+            diff={commitDiff}
+            diffLoading={commitLoading}
+            busy={busy}
+            dirty={(status?.files.length ?? 0) > 0}
+            canRewrite
+            notify={notify}
+            onSelect={setSelectedCommit}
+            onSquash={handleSquashRange}
+            onEditMessage={handleEditMessage}
+            onReset={handleReset}
+            onRevert={handleRevert}
+            onUndoCommit={handleUndoCommit}
+            onBranchMenu={setBranchAnchor}
+          />
+        ) : (
+          <StashesView
+            stashes={stashes}
+            selected={selectedStash}
+            diff={stashDiff}
+            diffLoading={stashLoading}
+            busy={busy}
+            canStash={(status?.files.length ?? 0) > 0}
+            onSelect={setSelectedStash}
+            onSave={openStashPrompt}
+            onApply={handleStashApply}
+            onDrop={handleStashDrop}
+          />
+        )}
+      </div>
+
+      {branchAnchor && (
+        <BranchMenu
+          branches={branches}
+          currentBranch={status?.branch ?? null}
+          anchor={branchAnchor}
+          busy={busy}
+          onClose={() => setBranchAnchor(null)}
+          onCheckout={handleCheckout}
+          onMerge={handleMerge}
+          onDelete={handleDeleteBranch}
+          onCreateRequest={openCreateBranch}
+        />
+      )}
+
+      {stashPromptOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setStashPromptOpen(false);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Save Stash</div>
+            <p className="modal-copy">
+              Give the stash a name. All current changes will be saved and the working tree will be
+              left clean.
+            </p>
+            <input
+              className="text-input"
+              autoFocus
+              placeholder="Stash message"
+              value={stashMessage}
+              spellCheck={false}
+              onChange={(event) => setStashMessage(event.target.value)}
+              onFocus={(event) => event.currentTarget.select()}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  confirmStashSave();
+                }
+                if (event.key === 'Escape' && !busy) setStashPromptOpen(false);
+              }}
+            />
+            <label className="checkbox modal-checkbox">
+              <input
+                type="checkbox"
+                checked={stashIncludeUntracked}
+                onChange={(event) => setStashIncludeUntracked(event.target.checked)}
+              />
+              Include untracked files
+            </label>
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setStashPromptOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !stashMessage.trim()}
+                onClick={confirmStashSave}
+              >
+                Save Stash
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {stashApplyTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setStashApplyTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Apply Stash</div>
+            <p className="modal-copy">
+              Apply <strong>{stashApplyTarget.ref}</strong> — {stashApplyTarget.message}
+            </p>
+            <div className="modal-options">
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={stashRestoreIndex}
+                  onChange={(event) => setStashRestoreIndex(event.target.checked)}
+                />
+                Restore staging area status
+              </label>
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={stashDeleteAfter}
+                  onChange={(event) => setStashDeleteAfter(event.target.checked)}
+                />
+                Delete stash after applying
+              </label>
+            </div>
+            {(status?.files.length ?? 0) > 0 && (
+              <p className="warn small">
+                You have uncommitted changes. Applying this stash may create conflicts.
+              </p>
+            )}
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setStashApplyTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy}
+                onClick={confirmStashApply}
+              >
+                {stashDeleteAfter ? 'Apply & Delete' : 'Apply'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {mergeTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setMergeTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Merge Branch</div>
+            <p className="modal-copy">
+              Merge <strong>{mergeTarget.name}</strong> into{' '}
+              <strong>{status?.branch || 'the current branch'}</strong>.
+            </p>
+            <div className="modal-options">
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={mergeSquash}
+                  onChange={(event) => setMergeSquash(event.target.checked)}
+                />
+                Squash commits
+              </label>
+              <span className="modal-option-desc">
+                Apply all merged changes as a single commit.
+              </span>
+
+              <label className={`checkbox ${mergeSquash ? 'disabled' : ''}`}>
+                <input
+                  type="checkbox"
+                  disabled={mergeSquash}
+                  checked={mergeNoFastForward}
+                  onChange={(event) => setMergeNoFastForward(event.target.checked)}
+                />
+                Always create a merge commit
+              </label>
+              <span className="modal-option-desc">
+                Create a merge commit even if the merge can fast-forward.
+              </span>
+
+              <label className={`checkbox ${mergeSquash ? '' : 'disabled'}`}>
+                <input
+                  type="checkbox"
+                  disabled={!mergeSquash}
+                  checked={mergeCommit}
+                  onChange={(event) => setMergeCommit(event.target.checked)}
+                />
+                Commit merged changes immediately
+              </label>
+              <span className="modal-option-desc">
+                For squash merges, commit the result now. Otherwise changes are left staged.
+              </span>
+            </div>
+            {(status?.files.length ?? 0) > 0 && (
+              <p className="warn small">Commit or stash changes before merging.</p>
+            )}
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setMergeTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || (status?.files.length ?? 0) > 0}
+                onClick={confirmMerge}
+              >
+                Merge
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {branchPromptOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setBranchPromptOpen(false);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Create Branch</div>
+            <p className="modal-copy">Create a new branch from an existing branch.</p>
+            <input
+              className="text-input"
+              autoFocus
+              placeholder="Branch name"
+              value={newBranchName}
+              spellCheck={false}
+              onChange={(event) => setNewBranchName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  confirmCreateBranch();
+                }
+                if (event.key === 'Escape' && !busy) setBranchPromptOpen(false);
+              }}
+            />
+            <label className="modal-field">
+              <span className="modal-field-label">Parent branch</span>
+              <select
+                className="text-input"
+                value={newBranchParent}
+                onChange={(event) => setNewBranchParent(event.target.value)}
+              >
+                {branches
+                  .filter((branch) => !branch.remote)
+                  .map((branch) => (
+                    <option key={branch.name} value={branch.name}>
+                      {branch.name}
+                    </option>
+                  ))}
+                {!branches.some(
+                  (branch) => !branch.remote && branch.name === newBranchParent,
+                ) && <option value={newBranchParent}>{newBranchParent}</option>}
+              </select>
+            </label>
+            <label className="checkbox modal-checkbox">
+              <input
+                type="checkbox"
+                checked={newBranchCheckout}
+                onChange={(event) => setNewBranchCheckout(event.target.checked)}
+              />
+              Check out after creating
+            </label>
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setBranchPromptOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !newBranchName.trim()}
+                onClick={confirmCreateBranch}
+              >
+                Create Branch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteBranchTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setDeleteBranchTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Delete Branch</div>
+            <p className="modal-copy">
+              Delete <strong>{deleteBranchTarget.name}</strong>?
+            </p>
+            {deleteBranchTarget.upstream && (
+              <div className="modal-options">
+                <label className="checkbox">
+                  <input
+                    type="checkbox"
+                    checked={deleteRemoteBranch}
+                    onChange={(event) => setDeleteRemoteBranch(event.target.checked)}
+                  />
+                  Also delete the tracked remote branch
+                </label>
+                <span className="modal-option-desc">
+                  {deleteBranchTarget.upstream}
+                </span>
+              </div>
+            )}
+            <div className="modal-options">
+              <label className="checkbox">
+                <input
+                  type="checkbox"
+                  checked={forceDeleteBranch}
+                  onChange={(event) => setForceDeleteBranch(event.target.checked)}
+                />
+                Force delete if not fully merged
+              </label>
+              <span className="modal-option-desc">
+                This can discard commits that are not reachable from another branch.
+              </span>
+            </div>
+            <p className="muted small">
+              If the branch is merged into HEAD, it can be deleted safely even if it has not been
+              pushed.
+            </p>
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setDeleteBranchTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn danger"
+                disabled={busy}
+                onClick={confirmDeleteBranch}
+              >
+                Delete Branch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,22 @@
+appId: com.repobench.app
+productName: RepoBench
+copyright: Copyright © 2026 RepoBench
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+
+asar: true
+
+mac:
+  category: public.app-category.developer-tools
+  icon: build/icon.icns
+  identity: null
+  darkModeSupport: true
+  target:
+    - dir

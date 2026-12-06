@@ -1,0 +1,1065 @@
+'use strict';
+
+const { execFile, spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const MAX_BUFFER = 64 * 1024 * 1024;
+
+function gitEnv() {
+  return {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    GIT_EDITOR: 'true',
+  };
+}
+
+/** Run a git command in a repo. Never rejects; returns a result object. */
+function git(repo, args, opts = {}) {
+  const { env: extraEnv, ...rest } = opts;
+  return new Promise((resolve) => {
+    execFile(
+      'git',
+      ['--no-pager', '-c', 'color.ui=false', '-c', 'core.quotepath=false', ...args],
+      {
+        cwd: repo,
+        maxBuffer: MAX_BUFFER,
+        env: { ...gitEnv(), ...(extraEnv || {}) },
+        ...rest,
+      },
+      (err, stdout, stderr) => {
+        resolve({
+          ok: !err,
+          stdout: stdout || '',
+          stderr: stderr || (err ? String(err.message || err) : ''),
+          code: err ? err.code : 0,
+        });
+      },
+    );
+  });
+}
+
+function toResult(r) {
+  const message = (r.ok ? r.stdout + r.stderr : r.stderr || r.stdout).trim();
+  return { ok: r.ok, message };
+}
+
+/* ------------------------------------------------------------------ */
+/* Repository discovery                                                */
+/* ------------------------------------------------------------------ */
+
+function isRepo(dir) {
+  try {
+    const stat = fs.statSync(path.join(dir, '.git'));
+    return stat.isDirectory() || stat.isFile();
+  } catch {
+    return false;
+  }
+}
+
+const SKIP_DIRS = new Set([
+  'node_modules',
+  'Library',
+  'Applications',
+  'System',
+  'Volumes',
+  'Pods',
+  '.Trash',
+]);
+
+function discoverRepos(root, maxDepth = 2) {
+  const found = [];
+  const seen = new Set();
+
+  const walk = (dir, depth) => {
+    if (found.length >= 300) return;
+    const real = (() => {
+      try {
+        return fs.realpathSync(dir);
+      } catch {
+        return dir;
+      }
+    })();
+    if (seen.has(real)) return;
+    seen.add(real);
+
+    if (isRepo(dir)) {
+      found.push(dir);
+      return;
+    }
+    if (depth >= maxDepth) return;
+
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
+      walk(path.join(dir, entry.name), depth + 1);
+    }
+  };
+
+  walk(root, 0);
+  return found.sort((a, b) => a.localeCompare(b));
+}
+
+/* ------------------------------------------------------------------ */
+/* Status                                                              */
+/* ------------------------------------------------------------------ */
+
+function parseStatus(out) {
+  const result = {
+    branch: null,
+    oid: null,
+    upstream: null,
+    ahead: 0,
+    behind: 0,
+    detached: false,
+    files: [],
+  };
+
+  const tokens = out.split('\0');
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) continue;
+
+    if (token.startsWith('# ')) {
+      const parts = token.slice(2).split(' ');
+      const key = parts[0];
+      const rest = parts.slice(1).join(' ');
+      if (key === 'branch.oid') result.oid = rest;
+      else if (key === 'branch.head') {
+        result.branch = rest;
+        if (rest === '(detached)') result.detached = true;
+      } else if (key === 'branch.upstream') result.upstream = rest;
+      else if (key === 'branch.ab') {
+        result.ahead = parseInt(parts[1]?.replace('+', ''), 10) || 0;
+        result.behind = parseInt(parts[2]?.replace('-', ''), 10) || 0;
+      }
+      continue;
+    }
+
+    const kind = token[0];
+
+    if (kind === '?') {
+      result.files.push({
+        path: token.slice(2),
+        untracked: true,
+        index: '.',
+        workdir: '?',
+        type: 'untracked',
+      });
+      continue;
+    }
+    if (kind === '!') continue;
+
+    if (kind === '1') {
+      const m = token.match(/^1 (\S)(\S) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (.*)$/);
+      if (!m) continue;
+      result.files.push({
+        index: m[1],
+        workdir: m[2],
+        path: m[9],
+        untracked: false,
+        type: 'ordinary',
+      });
+      continue;
+    }
+
+    if (kind === '2') {
+      const m = token.match(/^2 (\S)(\S) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (.*)$/);
+      if (!m) continue;
+      const origPath = tokens[i + 1] || '';
+      i += 1;
+      result.files.push({
+        index: m[1],
+        workdir: m[2],
+        path: m[10],
+        origPath,
+        untracked: false,
+        type: 'rename',
+      });
+      continue;
+    }
+
+    if (kind === 'u') {
+      const m = token.match(/^u (\S)(\S) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (\S+) (.*)$/);
+      if (!m) continue;
+      result.files.push({
+        index: m[1],
+        workdir: m[2],
+        path: m[11],
+        untracked: false,
+        type: 'unmerged',
+      });
+      continue;
+    }
+  }
+
+  return result;
+}
+
+async function getStatus(repo) {
+  const r = await git(repo, [
+    'status',
+    '--porcelain=v2',
+    '--branch',
+    '--untracked-files=all',
+    '-z',
+  ]);
+  if (!r.ok) throw new Error(r.stderr || 'git status failed');
+  const status = parseStatus(r.stdout);
+
+  // Include file mtimes so polling can detect content edits to files that were
+  // already modified (git status itself does not change in that case).
+  for (const file of status.files) {
+    try {
+      file.mtimeMs = fs.statSync(path.join(repo, file.path)).mtimeMs;
+    } catch {
+      file.mtimeMs = 0;
+    }
+  }
+
+  return status;
+}
+
+/* ------------------------------------------------------------------ */
+/* Branches                                                            */
+/* ------------------------------------------------------------------ */
+
+async function getBranches(repo) {
+  const fmt = [
+    '%(refname)',
+    '%(refname:short)',
+    '%(objectname:short)',
+    '%(upstream:short)',
+    '%(committerdate:iso8601)',
+    '%(subject)',
+    '%(HEAD)',
+    '%(symref)',
+  ].join('%09');
+
+  const r = await git(repo, ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes']);
+  if (!r.ok) return [];
+
+  const branches = [];
+  for (const line of r.stdout.split('\n')) {
+    if (!line.trim()) continue;
+    const [refname, short, sha, upstream, date, subject, head, symref] = line.split('\t');
+    if (!refname || !short) continue;
+    if (symref) continue; // skip origin/HEAD style symbolic refs
+    const remote = refname.startsWith('refs/remotes/');
+    branches.push({
+      name: short,
+      full: refname,
+      remote,
+      sha: sha || '',
+      upstream: upstream || '',
+      date: date || '',
+      subject: subject || '',
+      current: head === '*',
+    });
+  }
+
+  branches.sort((a, b) => {
+    if (a.remote !== b.remote) return a.remote ? 1 : -1;
+    if (a.current !== b.current) return a.current ? -1 : 1;
+    if (a.remote === b.remote) return a.name.localeCompare(b.name);
+    return 0;
+  });
+  return branches;
+}
+
+/* ------------------------------------------------------------------ */
+/* Log                                                                 */
+/* ------------------------------------------------------------------ */
+
+async function getLog(repo, limit = 200, ref = 'HEAD') {
+  const fmt = [
+    '%H',
+    '%h',
+    '%an',
+    '%ae',
+    '%aI',
+    '%cn',
+    '%ce',
+    '%cI',
+    '%P',
+    '%T',
+    '%D',
+    '%s',
+    '%b',
+  ].join('%x1f');
+
+  const r = await git(repo, ['log', ref || 'HEAD', '-n', String(limit), `--pretty=format:${fmt}`, '-z']);
+  if (!r.ok) {
+    if (/does not have any commits|unknown revision|bad default revision|ambiguous argument 'HEAD'/i.test(r.stderr)) {
+      return [];
+    }
+    throw new Error(r.stderr);
+  }
+
+  return r.stdout
+    .split('\0')
+    .filter((record) => record.trim().length > 0)
+    .map((record) => {
+      const parts = record.split('\x1f');
+      const [
+        hash,
+        short,
+        author,
+        email,
+        authorDate,
+        committer,
+        committerEmail,
+        committerDate,
+        parents,
+        tree,
+        refs,
+        subject,
+      ] = parts;
+      const body = parts.slice(12).join('\x1f').trim();
+      return {
+        hash,
+        short,
+        author,
+        email,
+        date: authorDate,
+        authorDate,
+        committer: committer || '',
+        committerEmail: committerEmail || '',
+        committerDate: committerDate || '',
+        parents: parents ? parents.split(' ').filter(Boolean) : [],
+        tree: tree || '',
+        refs: refs ? refs.split(', ').filter(Boolean) : [],
+        subject: subject || '',
+        body,
+      };
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* Diffs                                                               */
+/* ------------------------------------------------------------------ */
+
+async function getFileDiff(repo, filePath, untracked) {
+  const parts = [];
+
+  if (untracked) {
+    const r = await git(repo, ['diff', '--no-index', '--', '/dev/null', filePath]);
+    if (r.stdout.trim()) parts.push({ label: 'New file', diff: r.stdout });
+    return { parts };
+  }
+
+  const staged = await git(repo, ['diff', '--cached', '--', filePath]);
+  if (staged.stdout.trim()) parts.push({ label: 'Staged', diff: staged.stdout });
+
+  const unstaged = await git(repo, ['diff', '--', filePath]);
+  if (unstaged.stdout.trim()) parts.push({ label: 'Unstaged', diff: unstaged.stdout });
+
+  return { parts };
+}
+
+async function getCommitDiff(repo, hash) {
+  // Diff against the first parent so merge commits show what they brought in.
+  // Falls back to `git show` for root commits, which have no parent.
+  let r = await git(repo, ['diff', '--no-color', `${hash}^1`, hash]);
+  if (!r.ok) r = await git(repo, ['show', '--no-color', '--format=', '--patch', hash]);
+  return { ok: r.ok, diff: r.stdout, message: r.ok ? '' : r.stderr || 'Unable to load commit' };
+}
+
+/* ------------------------------------------------------------------ */
+/* Mutations                                                           */
+/* ------------------------------------------------------------------ */
+
+async function stage(repo, paths) {
+  return toResult(await git(repo, ['add', '--', ...paths]));
+}
+
+async function stageAll(repo) {
+  return toResult(await git(repo, ['add', '-A']));
+}
+
+async function unstage(repo, paths) {
+  let r = await git(repo, ['restore', '--staged', '--', ...paths]);
+  if (!r.ok) r = await git(repo, ['reset', 'HEAD', '--', ...paths]);
+  return toResult(r);
+}
+
+async function unstageAll(repo) {
+  let r = await git(repo, ['restore', '--staged', '.']);
+  if (!r.ok) r = await git(repo, ['reset', 'HEAD']);
+  if (!r.ok) r = await git(repo, ['rm', '-r', '--cached', '--ignore-unmatch', '.']);
+  return toResult(r);
+}
+
+async function discard(repo, entries) {
+  const messages = [];
+  let ok = true;
+
+  for (const entry of entries) {
+    const p = entry.path;
+    if (entry.untracked) {
+      const r = await git(repo, ['clean', '-f', '--', p]);
+      if (!r.ok) {
+        ok = false;
+        messages.push(r.stderr);
+      }
+      continue;
+    }
+
+    if (entry.index === 'A') {
+      // Newly staged file: unstage it, then remove it from the working tree.
+      await git(repo, ['restore', '--staged', '--', p]);
+      const r = await git(repo, ['clean', '-f', '--', p]);
+      if (!r.ok) {
+        ok = false;
+        messages.push(r.stderr);
+      }
+      continue;
+    }
+
+    const r = await git(repo, ['restore', '--staged', '--worktree', '--', p]);
+    if (!r.ok) {
+      ok = false;
+      messages.push(r.stderr);
+    }
+  }
+
+  return { ok, message: messages.join('\n').trim() };
+}
+
+async function commit(repo, message, amend, signOff = false) {
+  if (!message || !message.trim()) {
+    if (!amend) return { ok: false, message: 'Commit message is required.' };
+  }
+  const args = ['commit'];
+  if (amend) args.push('--amend');
+  if (signOff) args.push('--signoff');
+  if (message && message.trim()) {
+    args.push('-m', message);
+  } else {
+    args.push('--no-edit');
+  }
+  return toResult(await git(repo, args));
+}
+
+async function amendMessage(repo, message) {
+  if (!message || !message.trim()) {
+    return { ok: false, message: 'Commit message is required.' };
+  }
+  // --only keeps already-staged changes out of the amended commit.
+  return toResult(await git(repo, ['commit', '--amend', '--only', '-m', message]));
+}
+
+async function currentBranch(repo) {
+  const r = await git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']);
+  return r.ok ? r.stdout.trim() : '';
+}
+
+async function firstRemote(repo) {
+  const r = await git(repo, ['remote']);
+  const remotes = r.ok ? r.stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+  return remotes.includes('origin') ? 'origin' : remotes[0] || 'origin';
+}
+
+async function push(repo) {
+  let r = await git(repo, ['push']);
+  if (!r.ok && /no upstream branch|has no upstream/i.test(r.stderr)) {
+    const branch = await currentBranch(repo);
+    const remote = await firstRemote(repo);
+    r = await git(repo, ['push', '-u', remote, branch]);
+  }
+  return toResult(r);
+}
+
+async function pull(repo) {
+  return toResult(await git(repo, ['pull']));
+}
+
+async function fetchRemotes(repo) {
+  return toResult(await git(repo, ['fetch', '--all', '--prune']));
+}
+
+async function stashList(repo) {
+  const r = await git(repo, [
+    'stash',
+    'list',
+    '--pretty=format:%gd%x1f%H%x1f%gs%x1f%ci',
+  ]);
+  if (!r.ok) return [];
+  return r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [ref, hash, message, date] = line.split('\x1f');
+      return {
+        ref,
+        hash: hash || '',
+        message: message || '',
+        date: date || '',
+      };
+    });
+}
+
+async function getStashDiff(repo, ref) {
+  const r = await git(repo, ['stash', 'show', '--no-color', '--patch', ref]);
+  return { ok: r.ok, diff: r.stdout, message: r.ok ? '' : r.stderr || 'Unable to load stash' };
+}
+
+async function getTags(repo) {
+  const fmt = '%(refname:short)%09%(objectname:short)%09%(creatordate:iso8601)';
+  const r = await git(repo, ['for-each-ref', `--format=${fmt}`, 'refs/tags']);
+  if (!r.ok) return [];
+  return r.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [name, sha, date] = line.split('\t');
+      return { name, sha: sha || '', date: date || '' };
+    });
+}
+
+async function getRemotes(repo) {
+  const r = await git(repo, ['remote', '-v']);
+  if (!r.ok) return [];
+  const byName = new Map();
+  for (const line of r.stdout.split('\n')) {
+    const match = line.match(/^(\S+)\t(.+?) \((fetch|push)\)$/);
+    if (!match) continue;
+    const [, name, url] = match;
+    if (!byName.has(name)) byName.set(name, { name, url });
+  }
+  return [...byName.values()];
+}
+
+async function getIdentity(repo) {
+  const [name, email] = await Promise.all([
+    git(repo, ['config', 'user.name']),
+    git(repo, ['config', 'user.email']),
+  ]);
+  return {
+    name: name.ok ? name.stdout.trim() : '',
+    email: email.ok ? email.stdout.trim() : '',
+  };
+}
+
+async function stashSave(repo, message, includeUntracked = true) {
+  const args = ['stash', 'push'];
+  if (includeUntracked) args.push('--include-untracked');
+  if (message && message.trim()) args.push('-m', message.trim());
+  return toResult(await git(repo, args));
+}
+
+async function stashPop(repo, ref) {
+  return toResult(await git(repo, ['stash', 'pop', ref]));
+}
+
+async function stashApply(repo, ref, options = {}) {
+  const args = ['stash', options.deleteAfter ? 'pop' : 'apply'];
+  if (options.restoreIndex) args.push('--index');
+  args.push(ref);
+  return toResult(await git(repo, args));
+}
+
+async function stashDrop(repo, ref) {
+  return toResult(await git(repo, ['stash', 'drop', ref]));
+}
+
+function gitWithInput(repo, args, input) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      'git',
+      ['--no-pager', '-c', 'color.ui=false', '-c', 'core.quotepath=false', ...args],
+      { cwd: repo, env: gitEnv() },
+    );
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk.toString();
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+    });
+    child.on('error', (error) => {
+      resolve({ ok: false, stdout, stderr: String(error.message || error), code: -1 });
+    });
+    child.on('close', (code) => {
+      resolve({ ok: code === 0, stdout, stderr, code });
+    });
+    child.stdin.write(input || '');
+    child.stdin.end();
+  });
+}
+
+/**
+ * Apply a single-hunk patch produced from the working diff.
+ * mode: stage   -> apply to the index
+ *       unstage -> reverse-apply a staged hunk back out of the index
+ *       discard -> reverse-apply an unstaged hunk to the working tree
+ */
+async function applyHunk(repo, patch, mode) {
+  if (typeof patch !== 'string' || !patch.trim()) {
+    return { ok: false, message: 'Empty patch.' };
+  }
+  const args = ['apply', '--whitespace=nowarn'];
+  if (mode === 'stage') args.push('--cached');
+  else if (mode === 'unstage') args.push('--cached', '--reverse');
+  else if (mode === 'discard') args.push('--reverse');
+  else return { ok: false, message: 'Unknown hunk action.' };
+
+  const input = patch.endsWith('\n') ? patch : patch + '\n';
+  return toResult(await gitWithInput(repo, args, input));
+}
+
+async function merge(repo, branch, options = {}) {
+  const args = ['merge'];
+  if (options.squash) args.push('--squash');
+  else if (options.noFastForward) args.push('--no-ff');
+  args.push('--no-edit', branch);
+
+  const result = await git(repo, args);
+  if (!result.ok) return toResult(result);
+
+  if (options.squash) {
+    if (options.commit === false) {
+      return {
+        ok: true,
+        message: 'Merge applied. Changes are staged for you to commit.',
+      };
+    }
+    return toResult(
+      await git(repo, ['commit', '-m', options.message || `Merge branch '${branch}'`]),
+    );
+  }
+
+  return { ok: true, message: 'Merged.' };
+}
+
+async function squash(repo, count, message) {
+  if (!Number.isInteger(count) || count < 2) {
+    return { ok: false, message: 'Select at least two commits to squash.' };
+  }
+  if (!message || !message.trim()) {
+    return { ok: false, message: 'A squash message is required.' };
+  }
+  const reset = await git(repo, ['reset', '--soft', `HEAD~${count}`]);
+  if (!reset.ok) return toResult(reset);
+  return toResult(await git(repo, ['commit', '-m', message]));
+}
+
+async function runScriptedRebase(repo, base, todo, message) {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'repobench-rebase-'));
+  const todoPath = path.join(tempDir, 'todo.txt');
+  const messagePath = path.join(tempDir, 'message.txt');
+  const sequenceEditor = path.join(tempDir, 'sequence-editor.sh');
+  const commitEditor = path.join(tempDir, 'commit-editor.sh');
+
+  fs.writeFileSync(todoPath, todo + '\n');
+  fs.writeFileSync(messagePath, (message || '').trim() + '\n');
+  fs.writeFileSync(sequenceEditor, `#!/bin/sh\ncp "${todoPath}" "$1"\n`);
+  fs.writeFileSync(commitEditor, `#!/bin/sh\ncp "${messagePath}" "$1"\n`);
+  fs.chmodSync(sequenceEditor, 0o755);
+  fs.chmodSync(commitEditor, 0o755);
+
+  const rebase = await git(repo, ['rebase', '-i', base], {
+    env: {
+      ...gitEnv(),
+      GIT_SEQUENCE_EDITOR: sequenceEditor,
+      GIT_EDITOR: commitEditor,
+    },
+  });
+
+  try {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  } catch {
+    /* ignore cleanup failures */
+  }
+
+  if (!rebase.ok) {
+    await git(repo, ['rebase', '--abort']);
+    return { ok: false, message: rebase.stderr || 'History rewrite failed.' };
+  }
+
+  return { ok: true, message: '' };
+}
+
+/**
+ * Squash a contiguous range of commits on the current branch.
+ * Tip ranges use reset --soft; middle ranges use a scripted interactive rebase.
+ */
+async function squashRange(repo, oldest, newest, message) {
+  if (!oldest || !newest) return { ok: false, message: 'Select a commit range.' };
+  if (oldest === newest) return { ok: false, message: 'Select at least two commits.' };
+  if (!message || !message.trim()) {
+    return { ok: false, message: 'A squash message is required.' };
+  }
+
+  const headResult = await git(repo, ['rev-parse', 'HEAD']);
+  if (!headResult.ok) return { ok: false, message: 'This repository has no commits.' };
+  const head = headResult.stdout.trim();
+
+  const oldestResult = await git(repo, ['rev-parse', '--verify', `${oldest}^{commit}`]);
+  const newestResult = await git(repo, ['rev-parse', '--verify', `${newest}^{commit}`]);
+  if (!oldestResult.ok || !newestResult.ok) {
+    return { ok: false, message: 'One of the selected commits could not be resolved.' };
+  }
+  const oldestSha = oldestResult.stdout.trim();
+  const newestSha = newestResult.stdout.trim();
+
+  let check = await git(repo, ['merge-base', '--is-ancestor', newestSha, head]);
+  if (!check.ok) return { ok: false, message: 'The selected range is not on the current branch.' };
+  check = await git(repo, ['merge-base', '--is-ancestor', oldestSha, newestSha]);
+  if (!check.ok) return { ok: false, message: 'Select a contiguous range of commits.' };
+
+  const parentResult = await git(repo, ['rev-parse', '--verify', `${oldestSha}^`]);
+  if (!parentResult.ok) return { ok: false, message: "The initial commit can't be squashed." };
+  const base = parentResult.stdout.trim();
+
+  const merges = await git(repo, ['rev-list', '--merges', `${base}..${newestSha}`]);
+  if (merges.ok && merges.stdout.trim()) {
+    return {
+      ok: false,
+      message: 'Squashing a range that contains a merge commit is not supported yet.',
+    };
+  }
+
+  if (newestSha === head) {
+    const reset = await git(repo, ['reset', '--soft', base]);
+    if (!reset.ok) return toResult(reset);
+    return toResult(await git(repo, ['commit', '-m', message]));
+  }
+
+  const log = await git(repo, ['log', '--reverse', '--format=%H%x1f%s', `${base}..HEAD`]);
+  if (!log.ok) return toResult(log);
+
+  const list = log.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [hash, subject] = line.split('\x1f');
+      return { hash, subject: subject || '' };
+    });
+
+  const oldestIndex = list.findIndex((commit) => commit.hash === oldestSha);
+  const newestIndex = list.findIndex((commit) => commit.hash === newestSha);
+  if (oldestIndex === -1 || newestIndex === -1 || oldestIndex >= newestIndex) {
+    return { ok: false, message: 'The selected range could not be found.' };
+  }
+
+  const todo = list
+    .map((commit, index) => {
+      const command = index > oldestIndex && index <= newestIndex ? 'squash' : 'pick';
+      return `${command} ${commit.hash} ${commit.subject}`;
+    })
+    .join('\n');
+
+  const result = await runScriptedRebase(repo, base, todo, message);
+  return result.ok ? { ok: true, message: 'Commits squashed.' } : result;
+}
+
+async function editCommitMessage(repo, hash, message) {
+  if (!message || !message.trim()) {
+    return { ok: false, message: 'A commit message is required.' };
+  }
+  if (!hash) return { ok: false, message: 'Select a commit.' };
+
+  const head = await git(repo, ['rev-parse', 'HEAD']);
+  if (!head.ok) return { ok: false, message: 'This repository has no commits.' };
+  const headSha = head.stdout.trim();
+
+  const resolved = await git(repo, ['rev-parse', '--verify', `${hash}^{commit}`]);
+  if (!resolved.ok) return { ok: false, message: 'The selected commit could not be resolved.' };
+  const sha = resolved.stdout.trim();
+
+  if (sha === headSha) return amendMessage(repo, message);
+
+  const ancestor = await git(repo, ['merge-base', '--is-ancestor', sha, headSha]);
+  if (!ancestor.ok) {
+    return { ok: false, message: 'The selected commit is not on the current branch.' };
+  }
+
+  const parent = await git(repo, ['rev-parse', '--verify', `${sha}^`]);
+  if (!parent.ok) return { ok: false, message: "Editing the initial commit isn't supported yet." };
+  const base = parent.stdout.trim();
+
+  const merges = await git(repo, ['rev-list', '--merges', `${base}..HEAD`]);
+  if (merges.ok && merges.stdout.trim()) {
+    return {
+      ok: false,
+      message: 'Editing messages across merge commits is not supported yet.',
+    };
+  }
+
+  const log = await git(repo, ['log', '--reverse', '--format=%H%x1f%s', `${base}..HEAD`]);
+  if (!log.ok) return toResult(log);
+
+  const list = log.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [commitHash, subject] = line.split('\x1f');
+      return { hash: commitHash, subject: subject || '' };
+    });
+
+  const index = list.findIndex((commit) => commit.hash === sha);
+  if (index === -1) return { ok: false, message: 'The selected commit could not be found.' };
+
+  const todo = list
+    .map((commit, position) => {
+      const command = position === index ? 'reword' : 'pick';
+      return `${command} ${commit.hash} ${commit.subject}`;
+    })
+    .join('\n');
+
+  const result = await runScriptedRebase(repo, base, todo, message);
+  return result.ok ? { ok: true, message: 'Commit message updated.' } : result;
+}
+
+async function resetToCommit(repo, hash, mode = 'mixed') {
+  const allowed = new Set(['soft', 'mixed', 'hard']);
+  if (!allowed.has(mode)) return { ok: false, message: 'Unknown reset mode.' };
+  if (!hash) return { ok: false, message: 'Select a commit.' };
+  return toResult(await git(repo, ['reset', `--${mode}`, hash]));
+}
+
+async function revertCommits(repo, hashes, options = {}) {
+  const list = (Array.isArray(hashes) ? hashes : [hashes]).filter(Boolean);
+  if (list.length === 0) return { ok: false, message: 'Select a commit.' };
+
+  for (const hash of list) {
+    const parents = await git(repo, ['rev-list', '--parents', '-n', '1', hash]);
+    if (!parents.ok) return toResult(parents);
+    if (parents.stdout.trim().split(' ').filter(Boolean).length > 2) {
+      return { ok: false, message: 'Reverting merge commits is not supported yet.' };
+    }
+  }
+
+  const autoCommit = options.autoCommit !== false;
+  const result = await git(repo, [
+    'revert',
+    autoCommit ? '--no-edit' : '--no-commit',
+    ...list,
+  ]);
+  if (!result.ok) {
+    await git(repo, ['revert', '--abort']);
+    return { ok: false, message: result.stderr || 'Revert failed.' };
+  }
+  return {
+    ok: true,
+    message: autoCommit
+      ? `Reverted ${list.length} commit${list.length === 1 ? '' : 's'}.`
+      : `Applied revert for ${list.length} commit${list.length === 1 ? '' : 's'} to the working copy.`,
+  };
+}
+
+async function undoLastCommit(repo) {
+  const head = await git(repo, ['rev-parse', 'HEAD']);
+  if (!head.ok) return { ok: false, message: 'There is no commit to undo.' };
+  const parent = await git(repo, ['rev-parse', 'HEAD^']);
+  if (!parent.ok) return { ok: false, message: "The initial commit can't be undone." };
+  return toResult(await git(repo, ['reset', '--soft', 'HEAD^']));
+}
+
+async function createBranchAt(repo, name, ref, options = {}) {
+  const trimmed = (name || '').trim();
+  if (!trimmed) return { ok: false, message: 'Branch name is required.' };
+  if (options.checkout === false) {
+    return toResult(await git(repo, ['branch', trimmed, ref || 'HEAD']));
+  }
+  return toResult(await git(repo, ['checkout', '-b', trimmed, ref || 'HEAD']));
+}
+
+async function createTagAt(repo, name, ref) {
+  const trimmed = (name || '').trim();
+  if (!trimmed) return { ok: false, message: 'Tag name is required.' };
+  return toResult(await git(repo, ['tag', trimmed, ref || 'HEAD']));
+}
+
+async function deleteTag(repo, name) {
+  return toResult(await git(repo, ['tag', '-d', name]));
+}
+
+async function addRemote(repo, name, url) {
+  const trimmedName = (name || '').trim();
+  const trimmedUrl = (url || '').trim();
+  if (!trimmedName || !trimmedUrl) return { ok: false, message: 'Remote name and URL are required.' };
+  return toResult(await git(repo, ['remote', 'add', trimmedName, trimmedUrl]));
+}
+
+async function removeRemote(repo, name) {
+  return toResult(await git(repo, ['remote', 'remove', name]));
+}
+
+async function setRemoteUrl(repo, name, url) {
+  const trimmedUrl = (url || '').trim();
+  if (!trimmedUrl) return { ok: false, message: 'Remote URL is required.' };
+  return toResult(await git(repo, ['remote', 'set-url', name, trimmedUrl]));
+}
+
+async function sync(repo) {
+  const pullResult = await git(repo, ['pull']);
+  if (!pullResult.ok) return toResult(pullResult);
+  return push(repo);
+}
+
+async function forcePush(repo) {
+  let result = await git(repo, ['push', '--force-with-lease']);
+  if (!result.ok && /no upstream branch|has no upstream/i.test(result.stderr)) {
+    const branch = await currentBranch(repo);
+    const remote = await firstRemote(repo);
+    result = await git(repo, ['push', '--force-with-lease', '-u', remote, branch]);
+  }
+  return toResult(result);
+}
+
+function repoNameFromUrl(url) {
+  const cleaned = (url || '').trim().replace(/\/+$/, '');
+  const last = cleaned.split(/[/:]/).filter(Boolean).pop() || 'repository';
+  return last.replace(/\.git$/i, '') || 'repository';
+}
+
+async function cloneRepository(url, parentDir, name) {
+  const trimmedUrl = (url || '').trim();
+  if (!trimmedUrl) return { ok: false, message: 'Repository URL is required.' };
+  if (!parentDir) return { ok: false, message: 'Choose a destination folder.' };
+
+  const parent = path.resolve(parentDir);
+  if (!fs.existsSync(parent) || !fs.statSync(parent).isDirectory()) {
+    return { ok: false, message: 'The destination folder does not exist.' };
+  }
+
+  const repoName = (name || '').trim() || repoNameFromUrl(trimmedUrl);
+  if (!/^[A-Za-z0-9._-]+$/.test(repoName) || repoName === '.' || repoName === '..') {
+    return { ok: false, message: 'Invalid repository folder name.' };
+  }
+
+  const destination = path.join(parent, repoName);
+  if (fs.existsSync(destination)) {
+    return { ok: false, message: `Destination already exists: ${destination}` };
+  }
+
+  const result = await git(parent, ['clone', trimmedUrl, destination]);
+  if (!result.ok) return { ok: false, message: result.stderr || 'Clone failed.' };
+
+  return { ok: true, message: `Cloned into ${destination}`, path: destination };
+}
+
+async function checkout(repo, name, remote) {
+  if (remote) {
+    const local = name.split('/').slice(1).join('/') || name;
+    return toResult(await git(repo, ['checkout', '-b', local, '--track', name]));
+  }
+  return toResult(await git(repo, ['checkout', name]));
+}
+
+async function createBranch(repo, name) {
+  const trimmed = (name || '').trim();
+  if (!trimmed) return { ok: false, message: 'Branch name is required.' };
+  return toResult(await git(repo, ['checkout', '-b', trimmed]));
+}
+
+async function deleteBranch(repo, name, options = {}) {
+  const upstreamResult = await git(repo, [
+    'for-each-ref',
+    '--format=%(upstream:short)',
+    `refs/heads/${name}`,
+  ]);
+  const upstream = upstreamResult.ok ? upstreamResult.stdout.trim() : '';
+
+  let localResult;
+  if (options.force) {
+    localResult = await git(repo, ['branch', '-D', name]);
+  } else {
+    localResult = await git(repo, ['branch', '-d', name]);
+
+    // `git branch -d` refuses when the branch is merged into HEAD but not into
+    // its upstream (e.g. local commits not pushed yet). In that case the
+    // commits are already reachable from HEAD, so force deletion is safe.
+    if (!localResult.ok) {
+      const mergedResult = await git(repo, ['branch', '--merged', 'HEAD', '--format=%(refname:short)']);
+      const mergedBranches = mergedResult.ok
+        ? mergedResult.stdout.split('\n').map((entry) => entry.trim())
+        : [];
+      if (mergedBranches.includes(name)) {
+        localResult = await git(repo, ['branch', '-D', name]);
+      }
+    }
+  }
+
+  if (!localResult.ok) return toResult(localResult);
+
+  if (!options.deleteRemote || !upstream) return localResult;
+
+  const slash = upstream.indexOf('/');
+  if (slash === -1) return localResult;
+
+  const remote = upstream.slice(0, slash);
+  const remoteBranch = upstream.slice(slash + 1);
+  const remoteResult = await git(repo, ['push', remote, '--delete', remoteBranch]);
+  if (!remoteResult.ok) {
+    return {
+      ok: false,
+      message: `Local branch deleted, but deleting ${upstream} failed: ${
+        remoteResult.stderr || remoteResult.stdout
+      }`,
+    };
+  }
+
+  return { ok: true, message: `Deleted ${name} and ${upstream}.` };
+}
+
+module.exports = {
+  git,
+  isRepo,
+  discoverRepos,
+  getStatus,
+  getBranches,
+  getLog,
+  getTags,
+  getRemotes,
+  getIdentity,
+  getFileDiff,
+  getCommitDiff,
+  getStashDiff,
+  stage,
+  stageAll,
+  unstage,
+  unstageAll,
+  discard,
+  commit,
+  amendMessage,
+  applyHunk,
+  push,
+  pull,
+  fetchRemotes,
+  stashList,
+  stashSave,
+  stashPop,
+  stashApply,
+  stashDrop,
+  merge,
+  squash,
+  squashRange,
+  editCommitMessage,
+  resetToCommit,
+  revertCommits,
+  undoLastCommit,
+  createBranchAt,
+  createTagAt,
+  deleteTag,
+  addRemote,
+  removeRemote,
+  setRemoteUrl,
+  sync,
+  forcePush,
+  cloneRepository,
+  checkout,
+  createBranch,
+  deleteBranch,
+};

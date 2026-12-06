@@ -1,0 +1,61 @@
+import { Icon } from './Icon';
+
+const EXT_COLORS: Record<string, string> = {
+  js: '#d6b81f',
+  mjs: '#d6b81f',
+  cjs: '#d6b81f',
+  jsx: '#5bc0de',
+  ts: '#3178c6',
+  tsx: '#3178c6',
+  json: '#b9a91a',
+  css: '#8c4bff',
+  scss: '#c6538c',
+  sass: '#c6538c',
+  less: '#2b6cb0',
+  html: '#e34c26',
+  htm: '#e34c26',
+  vue: '#41b883',
+  svelte: '#ff3e00',
+  md: '#4b8bbe',
+  mdx: '#4b8bbe',
+  txt: '#8e8e93',
+  py: '#3572a5',
+  rb: '#cc342d',
+  go: '#00add8',
+  rs: '#dea584',
+  java: '#b07219',
+  kt: '#a97bff',
+  swift: '#f05138',
+  c: '#8a8a8a',
+  h: '#8a8a8a',
+  cpp: '#f34b7d',
+  hpp: '#f34b7d',
+  cs: '#178600',
+  php: '#777bb4',
+  sh: '#4eaa25',
+  zsh: '#4eaa25',
+  bash: '#4eaa25',
+  yml: '#cb171e',
+  yaml: '#cb171e',
+  toml: '#9c4221',
+  ini: '#8e8e93',
+  sql: '#e38c00',
+  png: '#a074c4',
+  jpg: '#a074c4',
+  jpeg: '#a074c4',
+  gif: '#a074c4',
+  webp: '#a074c4',
+  svg: '#ffb13b',
+  ico: '#a074c4',
+  lock: '#8e8e93',
+  gradle: '#02303a',
+  dockerfile: '#2496ed',
+  makefile: '#6d8086',
+};
+
+export function FileIcon({ path, size = 15 }: { path: string; size?: number }) {
+  const name = path.split('/').pop() || path;
+  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : name.toLowerCase();
+  const color = EXT_COLORS[ext] || 'var(--text-mute)';
+  return <Icon name="file" size={size} style={{ color }} className="file-type-icon" />;
+}

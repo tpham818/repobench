@@ -1,0 +1,8 @@
+node_modules
+dist
+release
+.DS_Store
+.idea
+*.log
+build/render
+build/icon.iconset
