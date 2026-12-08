@@ -20,8 +20,9 @@ credential helpers, and `gitconfig`.
 - **Hunk staging** — Stage Chunk / Unstage Chunk / Discard Chunk directly from the diff
 - **Commit & amend** — subject + description, author identity, amend with automatic message prefill,
   and an optional Sign Off trailer
-- **History** — multi-lane commit graph, month grouping, avatars, ref badges, full commit metadata,
-  collapsible changed files, and commit search
+- **History** — multi-lane commit graph across local branches, remotes, and tags, so fetched commits
+  appear immediately with their remote refs; month grouping, avatars, ref badges, full commit
+  metadata, collapsible changed files, and commit search
 - **Auto-refresh** — external file edits appear in the Working Copy within a couple of seconds
 - **History actions** — Shift-click and ⌘-click to select multiple commits; right-click for copy,
   reset HEAD, squash (multi-select only), revert, amend/edit the message, and undo
@@ -34,16 +35,26 @@ credential helpers, and `gitconfig`.
 - **Branches** — the sidebar branch list is selectable; choosing a branch opens its own commit
   history and commit diffs. Right-click a branch (or use its ••• button) for pin/unpin, check out,
   pull/push/force-push-with-lease, rename, merge/delete, create branch/tag/pull request, copy name,
-  and worktree actions. Double-click a branch to check it out. Pinned branches appear in a separate
-  section above the branch list. Branches checked out in another
-  worktree are marked `WT` instead of `HEAD`, so only the current worktree's branch shows `HEAD`.
+  and worktree actions. Double-click a branch to check it out, or to switch to the worktree where
+  it is already checked out. The same context menu opens from the toolbar branch picker; Check Out
+  is only unavailable for the branch that is current in this worktree, and checking out a branch
+  owned by another worktree switches the app to that worktree's working copy. If a branch is checked
+  out in multiple worktrees (possible with `git worktree add --force`), each worktree gets its own
+  switch and new-tab action. Pinned branches appear in a separate section above the branch list.
+  Branches checked out in another worktree are marked `WT` instead of `HEAD`, so only the current
+  worktree's branch shows `HEAD`.
   Create asks for name, parent, and checkout; merge offers squash, merge-commit, and commit options;
   delete offers tracked-remote and force options.
+- **Worktree tabs** — the window tab strip keeps one tab per open repository or linked worktree. Open
+  a worktree in a new tab from a branch's context menu, or use the tab strip's + menu. Checking out a
+  worktree branch switches the current tab to that worktree; closing the last tab returns to
+  Repositories. Back/Forward are tracked per tab.
 - **Tags & remotes** — create/delete tags and add/edit/remove remotes from the sidebar
 - **Stashes** — save with a name and optional untracked files; apply with restore-staging-area and
   delete-after-apply options; delete stashes from the list
-- **Sync** — fetch, pull, push, and pull-then-push sync. If a normal push is rejected because the
-  remote has newer commits, RepoBench offers a force-push-with-lease instead.
+- **Sync** — fetch, pull, push, and pull-then-push sync. Fetch updates remote-tracking branches and
+  incoming commits show up in History with their remote refs. If a normal push is rejected because
+  the remote has newer commits, RepoBench offers a force-push-with-lease instead.
 - **Keyboard shortcuts** — view switching, staging, discard, fetch/pull/push, and commit search
 - **Light / dark appearance** — follows macOS
 - **Window state** — opens at a sensible size and remembers size and position
@@ -151,7 +162,7 @@ Not included yet:
 - Global undo (`⌘Z`) beyond reverting the last commit
 - Hosting-service accounts and Pull Requests (GitHub/GitLab/Bitbucket)
 - Git LFS, GPG-signing UI, SSH key management
-- Worktrees, submodules, git-flow, custom themes
+- Submodules, git-flow, custom themes
 - Packaged installers / auto-update beyond the local `.app`
 
 ## Test hook

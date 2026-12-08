@@ -30,6 +30,7 @@ export type Branch = {
   subject: string;
   current: boolean;
   worktree: string | null;
+  worktrees: string[];
 };
 
 export type Commit = {
@@ -47,6 +48,7 @@ export type Commit = {
   subject: string;
   body: string;
   refs: string[];
+  onHeadBranch?: boolean;
 };
 
 export type Stash = {
@@ -54,6 +56,14 @@ export type Stash = {
   hash: string;
   message: string;
   date: string;
+};
+
+export type Worktree = {
+  path: string;
+  branch: string | null;
+  head: string;
+  detached: boolean;
+  bare: boolean;
 };
 
 export type Tag = {

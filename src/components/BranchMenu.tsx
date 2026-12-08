@@ -9,6 +9,7 @@ export function BranchMenu({
   busy,
   onClose,
   onCheckout,
+  onBranchMenu,
   onMerge,
   onDelete,
   onCreateRequest,
@@ -19,6 +20,7 @@ export function BranchMenu({
   busy: boolean;
   onClose: () => void;
   onCheckout: (branch: Branch) => void;
+  onBranchMenu: (branch: Branch, anchor: { x: number; y: number }) => void;
   onMerge: (branch: Branch) => void;
   onDelete: (branch: Branch) => void;
   onCreateRequest: () => void;
@@ -65,27 +67,66 @@ export function BranchMenu({
         <div className="branch-menu-section">Local</div>
         {locals.map((branch) => {
           const current = branch.name === currentBranch;
-          const worktree = current ? null : branch.worktree;
+          const worktrees = branch.remote
+            ? []
+            : branch.worktrees?.length
+              ? branch.worktrees
+              : branch.worktree
+                ? [branch.worktree]
+                : [];
+          const worktree = current ? null : worktrees[0] ?? null;
+          const extraWorktrees = current ? Math.max(0, worktrees.length - 1) : 0;
           return (
-            <div className={`branch-menu-row ${current ? 'current' : ''}`} key={branch.full}>
+            <div
+              className={`branch-menu-row ${current ? 'current' : ''}`}
+              key={branch.full}
+              onContextMenu={(event) => {
+                event.preventDefault();
+                onBranchMenu(branch, { x: event.clientX, y: event.clientY });
+                onClose();
+              }}
+            >
               <button
                 className="branch-menu-name"
-                disabled={current || busy || !!worktree}
+                disabled={current || busy}
                 onClick={() => {
                   onCheckout(branch);
                   onClose();
                 }}
                 title={
                   current
-                    ? 'Currently checked out'
+                    ? `Currently checked out${
+                        extraWorktrees > 0
+                          ? ` (also in ${extraWorktrees} other worktree${
+                              extraWorktrees === 1 ? '' : 's'
+                            })`
+                          : ''
+                      }`
                     : worktree
-                      ? `Checked out in worktree ${worktree}`
+                      ? worktrees.length > 1
+                        ? `Switch to the first of ${worktrees.length} worktrees`
+                        : `Switch to worktree ${worktree}`
                       : `Check out ${branch.name}`
                 }
               >
                 <Icon name={worktree ? 'worktree' : 'branch'} size={14} />
                 <span className="branch-menu-label">{branch.name}</span>
-                {worktree && <span className="worktree-badge">WT</span>}
+                {(worktree || extraWorktrees > 0) && (
+                  <span
+                    className="worktree-badge"
+                    title={
+                      current
+                        ? `Also checked out in ${extraWorktrees} other worktree${
+                            extraWorktrees === 1 ? '' : 's'
+                          }`
+                        : worktrees.length > 1
+                          ? `Checked out in ${worktrees.length} worktrees`
+                          : `Checked out in worktree ${worktree}`
+                    }
+                  >
+                    WT
+                  </span>
+                )}
                 {current && <span className="head-badge">HEAD</span>}
               </button>
               <span className="branch-menu-actions">
@@ -124,7 +165,15 @@ export function BranchMenu({
           <>
             <div className="branch-menu-section">Remote</div>
             {remotes.slice(0, 40).map((branch) => (
-              <div className="branch-menu-row" key={branch.full}>
+              <div
+                className="branch-menu-row"
+                key={branch.full}
+                onContextMenu={(event) => {
+                  event.preventDefault();
+                  onBranchMenu(branch, { x: event.clientX, y: event.clientY });
+                  onClose();
+                }}
+              >
                 <button
                   className="branch-menu-name"
                   disabled={busy}

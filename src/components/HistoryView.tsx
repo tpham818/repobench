@@ -198,8 +198,22 @@ export function HistoryView({
   const totals = useMemo(() => diffTotals(files), [files]);
   const refs = selected ? splitRefs(selected.refs) : [];
 
+  // History can include remote branches and tags, so the first row is not
+  // necessarily HEAD. Resolve the real HEAD from its decoration instead.
+  const headHash = useMemo(() => {
+    const head = commits.find((commit) =>
+      commit.refs.some((ref) => ref === 'HEAD' || ref.startsWith('HEAD -> ')),
+    );
+    return head?.hash ?? commits[0]?.hash ?? null;
+  }, [commits]);
+
   const canRangeSquash =
-    canRewrite && !dirty && !busy && selectedCount > 1 && contiguous;
+    canRewrite &&
+    !dirty &&
+    !busy &&
+    selectedCount > 1 &&
+    contiguous &&
+    selectedCommits.every((commit) => commit.onHeadBranch !== false);
   const canRevert = canRewrite && !dirty && !busy;
 
   // Reset the selection when switching branch/history context.
@@ -346,7 +360,7 @@ export function HistoryView({
   const openMessageEditor = (commit: Commit) => {
     setMessageSubject(commit.subject);
     setMessageBody(commit.body || '');
-    setMessageRequest({ commit, isHead: commit.hash === commits[0]?.hash });
+    setMessageRequest({ commit, isHead: commit.hash === headHash });
     setMenu(null);
   };
 
@@ -405,7 +419,6 @@ export function HistoryView({
   const menuCommit = menu ? commits.find((commit) => commit.hash === menu.hash) || null : null;
   const menuIsMulti = menu ? selection.has(menu.hash) && selection.size > 1 : false;
   const menuSelection = menuIsMulti ? selectedCommits : menuCommit ? [menuCommit] : [];
-  const menuIndex = menuCommit ? commits.findIndex((commit) => commit.hash === menuCommit.hash) : -1;
 
   const menuLeft = menu ? Math.max(10, Math.min(menu.x, window.innerWidth - 270)) : 0;
   const menuTop = menu ? Math.max(60, Math.min(menu.y, window.innerHeight - 360)) : 0;
@@ -540,7 +553,7 @@ export function HistoryView({
                     selected={selection.has(item.commit.hash)}
                     multi={selectedCount > 1 && selection.has(item.commit.hash)}
                     primary={item.commit.hash === selectedCommit}
-                    head={item.commit.hash === commits[0]?.hash}
+                    head={item.commit.hash === headHash}
                     style={{ height: ROW_H, paddingLeft: graphWidth + 10 }}
                     onClick={(event) => handleRowClick(item.commit, event)}
                     onContextMenu={(event) => handleRowContext(item.commit, event)}
@@ -719,24 +732,30 @@ export function HistoryView({
                 >
                   Revert “{menuCommit.short}”…
                 </button>
-                <div className="commit-menu-sep" />
-                <button
-                  className="commit-menu-item"
-                  onClick={() => openMessageEditor(menuCommit)}
-                >
-                  {menuIndex === 0 ? 'Amend Message…' : 'Edit Commit Message…'}
-                </button>
-                {menuIndex === 0 && (
-                  <button
-                    className="commit-menu-item"
-                    disabled={busy}
-                    onClick={() => {
-                      onUndoCommit();
-                      setMenu(null);
-                    }}
-                  >
-                    Undo Commit…
-                  </button>
+                {menuCommit.onHeadBranch !== false && (
+                  <>
+                    <div className="commit-menu-sep" />
+                    <button
+                      className="commit-menu-item"
+                      onClick={() => openMessageEditor(menuCommit)}
+                    >
+                      {menuCommit.hash === headHash
+                        ? 'Amend Message…'
+                        : 'Edit Commit Message…'}
+                    </button>
+                    {menuCommit.hash === headHash && (
+                      <button
+                        className="commit-menu-item"
+                        disabled={busy}
+                        onClick={() => {
+                          onUndoCommit();
+                          setMenu(null);
+                        }}
+                      >
+                        Undo Commit…
+                      </button>
+                    )}
+                  </>
                 )}
               </>
             )

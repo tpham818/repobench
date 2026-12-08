@@ -41,6 +41,8 @@ export function RepoShell({
   onHome,
   onView,
   onSelectBranch,
+  onSwitchWorktree,
+  onOpenWorktreeInNewTab,
   onAddRepo,
 }: {
   repoPath: string;
@@ -55,6 +57,8 @@ export function RepoShell({
   onHome: () => void;
   onView: (view: View) => void;
   onSelectBranch: (branchName: string) => void;
+  onSwitchWorktree: (path: string) => void;
+  onOpenWorktreeInNewTab: (path: string) => void;
   onAddRepo: () => void;
 }) {
   const [status, setStatus] = useState<Status | null>(null);
@@ -129,7 +133,7 @@ export function RepoShell({
         api.status(repoPath),
         api.branches(repoPath),
         api.pinnedBranches(repoPath),
-        api.log(repoPath, 300),
+        api.log(repoPath, 300, 'HEAD', true),
         api.stashList(repoPath),
         api.tags(repoPath),
         api.remotes(repoPath),
@@ -420,10 +424,19 @@ export function RepoShell({
 
   const handleCheckout = (branch: Branch) => {
     if (!branch.remote && branch.name === status?.branch) return;
-    if (!branch.remote && branch.worktree) {
+    const targetWorktree = branch.remote
+      ? null
+      : branch.worktrees?.[0] ?? branch.worktree ?? null;
+    if (targetWorktree && targetWorktree !== repoPath) {
+      // The branch is already checked out elsewhere. Rather than refusing,
+      // switch the app to that worktree and show its working copy.
+      onSwitchWorktree(targetWorktree);
+      return;
+    }
+    if (targetWorktree) {
       notify(
         'err',
-        `"${branch.name}" is already checked out in worktree ${branch.worktree}.`,
+        `"${branch.name}" is already checked out in worktree ${targetWorktree}.`,
       );
       return;
     }
@@ -515,16 +528,6 @@ export function RepoShell({
         isPinned ? prev.filter((name) => name !== branch.name) : [...prev, branch.name],
       );
     }
-  };
-
-  const handleOpenWorktree = (branch: Branch) => {
-    if (!branch.worktree) return;
-    run(() => api.openPath(branch.worktree as string), 'Opened worktree');
-  };
-
-  const handleOpenWorktreeTerminal = (branch: Branch) => {
-    if (!branch.worktree) return;
-    run(() => api.openTerminal(branch.worktree as string), 'Opened worktree in Terminal');
   };
 
   const handleMerge = (branch: Branch) => {
@@ -780,7 +783,7 @@ export function RepoShell({
     view === 'working'
       ? `Working Copy (${branch}${status?.files.length ? ` — ${pluralize(status.files.length, 'Changed File')}` : ''})`
       : view === 'history'
-        ? `${branch} (${commitCount(commits.length)})`
+        ? `All Branches (${commitCount(commits.length)})`
         : view === 'branch'
           ? `${branchName || branch} (${commitCount(branchCommits.length)})`
           : `Stashes (${stashes.length} Stash${stashes.length === 1 ? '' : 'es'})`;
@@ -936,6 +939,9 @@ export function RepoShell({
           busy={busy}
           onClose={() => setBranchAnchor(null)}
           onCheckout={handleCheckout}
+          onBranchMenu={(branchItem, anchor) =>
+            setBranchContext({ branch: branchItem, anchor })
+          }
           onMerge={handleMerge}
           onDelete={handleDeleteBranch}
           onCreateRequest={openCreateBranch}
@@ -945,12 +951,14 @@ export function RepoShell({
       {branchContext && (
         <BranchContextMenu
           branch={branchContext.branch}
+          repoPath={repoPath}
           currentBranch={status?.branch ?? null}
           anchor={branchContext.anchor}
           busy={busy}
           pinned={pinnedBranches.includes(branchContext.branch.name)}
           onClose={() => setBranchContext(null)}
           onCheckout={handleCheckout}
+          onSwitchWorktree={onSwitchWorktree}
           onPin={handleTogglePin}
           onPull={handleBranchPull}
           onPush={handleBranchPush}
@@ -961,8 +969,7 @@ export function RepoShell({
           onCreateBranch={(branch) => openCreateBranch(branch.name)}
           onCreateTag={openCreateTagFrom}
           onCreatePullRequest={handleCreatePullRequest}
-          onOpenWorktree={handleOpenWorktree}
-          onOpenWorktreeTerminal={handleOpenWorktreeTerminal}
+          onOpenWorktreeInNewTab={onOpenWorktreeInNewTab}
           onCopyName={handleCopyBranchName}
         />
       )}

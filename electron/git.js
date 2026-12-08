@@ -233,9 +233,9 @@ async function getStatus(repo) {
 /* ------------------------------------------------------------------ */
 
 /**
- * Map local branch refs to the worktree path where they are checked out.
- * `git for-each-ref %(HEAD)` only describes the current worktree, but with
- * linked worktrees we also want to know which branch each worktree owns.
+ * Map local branch refs to every worktree path where they are checked out.
+ * A branch is normally checked out at most once, but `git worktree add
+ * --force` can check the same branch out in more than one worktree.
  */
 async function getWorktreeBranches(repo) {
   const r = await git(repo, ['worktree', 'list', '--porcelain']);
@@ -248,12 +248,56 @@ async function getWorktreeBranches(repo) {
       worktreePath = line.slice('worktree '.length).trim();
     } else if (line.startsWith('branch ')) {
       const ref = line.slice('branch '.length).trim();
-      if (worktreePath && ref) byRef.set(ref, worktreePath);
+      if (worktreePath && ref) {
+        const paths = byRef.get(ref) || [];
+        paths.push(worktreePath);
+        byRef.set(ref, paths);
+      }
     } else if (!line.trim()) {
       worktreePath = '';
     }
   }
   return byRef;
+}
+
+async function getWorktrees(repo) {
+  const r = await git(repo, ['worktree', 'list', '--porcelain']);
+  if (!r.ok) return [];
+
+  const list = [];
+  let current = null;
+
+  const flush = () => {
+    if (current) {
+      list.push(current);
+      current = null;
+    }
+  };
+
+  for (const line of r.stdout.split('\n')) {
+    if (line.startsWith('worktree ')) {
+      flush();
+      current = {
+        path: line.slice('worktree '.length).trim(),
+        head: '',
+        branch: null,
+        detached: false,
+        bare: false,
+      };
+    } else if (current && line.startsWith('HEAD ')) {
+      current.head = line.slice('HEAD '.length).trim();
+    } else if (current && line.startsWith('branch ')) {
+      const ref = line.slice('branch '.length).trim();
+      current.branch = ref.replace(/^refs\/heads\//, '');
+    } else if (current && line === 'detached') {
+      current.detached = true;
+    } else if (current && line === 'bare') {
+      current.bare = true;
+    }
+  }
+  flush();
+
+  return list;
 }
 
 async function getBranches(repo) {
@@ -288,6 +332,7 @@ async function getBranches(repo) {
     if (symref) continue; // skip origin/HEAD style symbolic refs
     const remote = refname.startsWith('refs/remotes/');
     const current = !remote && short === currentBranch;
+    const worktreePaths = remote ? [] : worktreeBranches.get(refname) || [];
     branches.push({
       name: short,
       full: refname,
@@ -297,7 +342,8 @@ async function getBranches(repo) {
       date: date || '',
       subject: subject || '',
       current,
-      worktree: remote ? null : worktreeBranches.get(refname) || null,
+      worktree: worktreePaths[0] || null,
+      worktrees: worktreePaths,
     });
   }
 
@@ -333,7 +379,7 @@ async function getBranches(repo) {
 /* Log                                                                 */
 /* ------------------------------------------------------------------ */
 
-async function getLog(repo, limit = 200, ref = 'HEAD') {
+async function getLog(repo, limit = 200, ref = 'HEAD', all = false) {
   const fmt = [
     '%H',
     '%h',
@@ -350,7 +396,16 @@ async function getLog(repo, limit = 200, ref = 'HEAD') {
     '%b',
   ].join('%x1f');
 
-  const r = await git(repo, ['log', ref || 'HEAD', '-n', String(limit), `--pretty=format:${fmt}`, '-z']);
+  const revisions = all ? ['--branches', '--remotes', '--tags'] : [ref || 'HEAD'];
+  const r = await git(repo, [
+    'log',
+    ...revisions,
+    '--decorate-refs-exclude=refs/remotes/*/HEAD',
+    '-n',
+    String(limit),
+    `--pretty=format:${fmt}`,
+    '-z',
+  ]);
   if (!r.ok) {
     if (/does not have any commits|unknown revision|bad default revision|ambiguous argument 'HEAD'/i.test(r.stderr)) {
       return [];
@@ -358,7 +413,7 @@ async function getLog(repo, limit = 200, ref = 'HEAD') {
     throw new Error(r.stderr);
   }
 
-  return r.stdout
+  const commits = r.stdout
     .split('\0')
     .filter((record) => record.trim().length > 0)
     .map((record) => {
@@ -395,6 +450,18 @@ async function getLog(repo, limit = 200, ref = 'HEAD') {
         body,
       };
     });
+
+  if (all) {
+    const head = await git(repo, ['rev-list', 'HEAD', '-n', String(limit)]);
+    const headCommits = new Set(
+      head.ok ? head.stdout.split('\n').map((hash) => hash.trim()).filter(Boolean) : [],
+    );
+    for (const commit of commits) {
+      commit.onHeadBranch = headCommits.has(commit.hash);
+    }
+  }
+
+  return commits;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1036,7 +1103,10 @@ function splitUpstream(upstream) {
 
 async function branchWorktree(repo, name) {
   const worktrees = await getWorktreeBranches(repo);
-  return worktrees.get(`refs/heads/${name}`) || '';
+  const paths = worktrees.get(`refs/heads/${name}`) || [];
+  if (paths.length === 0) return '';
+  const resolved = path.resolve(repo);
+  return paths.find((item) => path.resolve(item) === resolved) || paths[0];
 }
 
 async function pullBranch(repo, name) {
@@ -1230,6 +1300,7 @@ module.exports = {
   discoverRepos,
   getStatus,
   getBranches,
+  getWorktrees,
   getLog,
   getTags,
   getRemotes,

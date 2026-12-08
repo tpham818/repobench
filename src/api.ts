@@ -11,6 +11,7 @@ import type {
   Stash,
   Status,
   Tag,
+  Worktree,
 } from './types';
 
 const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> =>
@@ -31,10 +32,12 @@ export const api = {
 
   status: (repo: string) => invoke<Status>('repo:status', repo),
   branches: (repo: string) => invoke<Branch[]>('repo:branches', repo),
+  worktrees: (repo: string) => invoke<Worktree[]>('repo:worktrees', repo),
   pinnedBranches: (repo: string) => invoke<string[]>('repo:pinnedBranches', repo),
   setBranchPinned: (repo: string, name: string, pinned: boolean) =>
     invoke<ActionResult>('repo:setBranchPinned', repo, name, pinned),
-  log: (repo: string, limit = 300, ref = 'HEAD') => invoke<Commit[]>('repo:log', repo, limit, ref),
+  log: (repo: string, limit = 300, ref = 'HEAD', all = false) =>
+    invoke<Commit[]>('repo:log', repo, limit, ref, all),
   tags: (repo: string) => invoke<Tag[]>('repo:tags', repo),
   remotes: (repo: string) => invoke<Remote[]>('repo:remotes', repo),
   identity: (repo: string) => invoke<Identity>('repo:identity', repo),
@@ -135,6 +138,4 @@ export const api = {
       repository?: { id: string; name: string; path: string };
     }>('repos:clone', url, parentDir, name),
   openFolder: (repo: string) => invoke<ActionResult>('repo:openFolder', repo),
-  openPath: (target: string) => invoke<ActionResult>('app:openPath', target),
-  openTerminal: (target: string) => invoke<ActionResult>('app:openTerminal', target),
 };

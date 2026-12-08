@@ -88,12 +88,26 @@ export function RepoSidebar({
 
   const renderBranch = (branch: Branch) => {
     const current = branch.name === currentBranch && !branch.remote;
-    const worktree = current ? null : branch.worktree;
+    const worktrees = !branch.remote
+      ? branch.worktrees?.length
+        ? branch.worktrees
+        : branch.worktree
+          ? [branch.worktree]
+          : []
+      : [];
+    const worktree = current ? null : worktrees[0] ?? null;
+    const extraWorktrees = current ? Math.max(0, worktrees.length - 1) : 0;
     const selected = selectedBranch === branch.name;
     const title = current
-      ? `${branch.name} — currently checked out`
+      ? `${branch.name} — currently checked out${
+          extraWorktrees > 0
+            ? ` (also in ${extraWorktrees} other worktree${extraWorktrees === 1 ? '' : 's'})`
+            : ''
+        }`
       : worktree
-        ? `${branch.name} — checked out in worktree ${worktree}`
+        ? worktrees.length > 1
+          ? `${branch.name} — show history (double-click to switch to the first of ${worktrees.length} worktrees)`
+          : `${branch.name} — show history (double-click to switch to worktree ${worktree})`
         : `${branch.name} — show history (double-click to check out)`;
     return (
       <div
@@ -113,7 +127,7 @@ export function RepoSidebar({
           disabled={busy}
           onClick={() => onSelectBranch(branch)}
           onDoubleClick={() => {
-            if (busy || current || worktree) return;
+            if (busy || current) return;
             onCheckoutBranch(branch);
           }}
         >
@@ -125,10 +139,22 @@ export function RepoSidebar({
               {status && status.behind > 0 && <>↓{status.behind}</>}
             </span>
           )}
-          {worktree && (
+          {(worktree || extraWorktrees > 0) && (
             <span
               className="worktree-badge"
-              title={`Checked out in worktree “${basename(worktree)}”`}
+              title={
+                current
+                  ? `Also checked out in ${extraWorktrees} other worktree${
+                      extraWorktrees === 1 ? '' : 's'
+                    }`
+                  : worktree
+                    ? `Checked out in ${
+                        worktrees.length > 1
+                          ? `${worktrees.length} worktrees, including “${basename(worktree)}”`
+                          : `worktree “${basename(worktree)}”`
+                      } — double-click to switch to it`
+                    : ''
+              }
             >
               WT
             </span>

@@ -30,12 +30,14 @@ function MenuItem({ icon, label, disabled, danger, title, onSelect }: MenuItemPr
 
 export function BranchContextMenu({
   branch,
+  repoPath,
   currentBranch,
   anchor,
   busy,
   pinned,
   onClose,
   onCheckout,
+  onSwitchWorktree,
   onPin,
   onPull,
   onPush,
@@ -46,17 +48,18 @@ export function BranchContextMenu({
   onCreateBranch,
   onCreateTag,
   onCreatePullRequest,
-  onOpenWorktree,
-  onOpenWorktreeTerminal,
+  onOpenWorktreeInNewTab,
   onCopyName,
 }: {
   branch: Branch;
+  repoPath: string;
   currentBranch: string | null;
   anchor: { x: number; y: number };
   busy: boolean;
   pinned: boolean;
   onClose: () => void;
   onCheckout: (branch: Branch) => void;
+  onSwitchWorktree: (path: string) => void;
   onPin: (branch: Branch) => void;
   onPull: (branch: Branch) => void;
   onPush: (branch: Branch) => void;
@@ -67,8 +70,7 @@ export function BranchContextMenu({
   onCreateBranch: (branch: Branch) => void;
   onCreateTag: (branch: Branch) => void;
   onCreatePullRequest: (branch: Branch) => void;
-  onOpenWorktree: (branch: Branch) => void;
-  onOpenWorktreeTerminal: (branch: Branch) => void;
+  onOpenWorktreeInNewTab: (path: string) => void;
   onCopyName: (branch: Branch) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -89,18 +91,34 @@ export function BranchContextMenu({
   }, [onClose]);
 
   const isCurrent = !branch.remote && branch.name === currentBranch;
-  const worktree = !branch.remote && !isCurrent ? branch.worktree : null;
+  const worktrees = !branch.remote
+    ? branch.worktrees?.length
+      ? branch.worktrees
+      : branch.worktree
+        ? [branch.worktree]
+        : []
+    : [];
+  const otherWorktrees = worktrees.filter((path) => path !== repoPath);
+  const worktree = otherWorktrees[0] ?? null;
+  const multipleWorktrees = otherWorktrees.length > 1;
+  const showWorktreeList = otherWorktrees.length > 0 && (isCurrent || multipleWorktrees);
   const width = 280;
   const left = Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8));
-  const top = Math.max(52, Math.min(anchor.y, window.innerHeight - 460));
+  const top = Math.max(52, Math.min(anchor.y, window.innerHeight - 220));
+  const maxHeight = Math.max(180, window.innerHeight - top - 8);
 
   const select = (action: (branch: Branch) => void) => {
     onClose();
     action(branch);
   };
 
+  const selectPath = (path: string, action: (path: string) => void) => {
+    onClose();
+    action(path);
+  };
+
   return (
-    <div className="branch-context-menu" style={{ left, top, width }} ref={ref}>
+    <div className="branch-context-menu" style={{ left, top, width, maxHeight }} ref={ref}>
       <div className="branch-context-head">
         <Icon name={worktree ? 'worktree' : branch.remote ? 'cloud' : 'branch'} size={14} />
         <span className="branch-context-title" title={branch.name}>
@@ -113,9 +131,13 @@ export function BranchContextMenu({
       {isCurrent && (
         <div className="branch-context-note">Currently checked out in this worktree</div>
       )}
-      {worktree && (
-        <div className="branch-context-note" title={worktree}>
-          Checked out in worktree “{basename(worktree)}”
+      {otherWorktrees.length > 0 && (
+        <div className="branch-context-note" title={otherWorktrees.join('\n')}>
+          {multipleWorktrees
+            ? `${isCurrent ? 'Also checked out' : 'Checked out'} in ${otherWorktrees.length} worktrees`
+            : `${isCurrent ? 'Also checked out' : 'Checked out'} in worktree “${basename(
+                worktree,
+              )}”${isCurrent ? '' : ' — Check Out switches to it'}`}
         </div>
       )}
 
@@ -131,13 +153,66 @@ export function BranchContextMenu({
         </>
       )}
 
-      {!isCurrent && !worktree && (
-        <MenuItem
-          icon="branch"
-          label={branch.remote ? 'Check Out as Local Branch' : 'Check Out'}
-          disabled={busy}
-          onSelect={() => select(onCheckout)}
-        />
+      {showWorktreeList ? (
+        <>
+          {isCurrent && (
+            <MenuItem
+              icon="branch"
+              label="Check Out"
+              disabled
+              title="This branch is already checked out in this worktree"
+              onSelect={() => {}}
+            />
+          )}
+          <div className="branch-context-label">Worktrees</div>
+          {otherWorktrees.map((path) => (
+            <MenuItem
+              key={`switch:${path}`}
+              icon="worktree"
+              label={`Switch to “${basename(path)}”`}
+              disabled={busy}
+              title={`Switch this window to ${path}`}
+              onSelect={() => selectPath(path, onSwitchWorktree)}
+            />
+          ))}
+          {otherWorktrees.map((path) => (
+            <MenuItem
+              key={`tab:${path}`}
+              icon="plus"
+              label={`Open “${basename(path)}” in New Tab`}
+              disabled={busy}
+              title={`Open ${path} in a new tab`}
+              onSelect={() => selectPath(path, onOpenWorktreeInNewTab)}
+            />
+          ))}
+        </>
+      ) : (
+        <>
+          <MenuItem
+            icon={worktree ? 'worktree' : 'branch'}
+            label={branch.remote ? 'Check Out as Local Branch' : 'Check Out'}
+            disabled={busy || isCurrent}
+            title={
+              isCurrent
+                ? 'This branch is already checked out in this worktree'
+                : worktree
+                  ? `This branch is checked out in worktree “${basename(worktree)}” — checking out switches to that worktree`
+                  : branch.remote
+                    ? `Create a local branch tracking ${branch.name} and check it out`
+                    : `Check out ${branch.name}`
+            }
+            onSelect={() => select(onCheckout)}
+          />
+          {worktree && (
+            <MenuItem
+              icon="worktree"
+              label="Open Worktree in New Tab"
+              disabled={busy}
+              title={`Open ${worktree} in a new tab`}
+              onSelect={() => selectPath(worktree, onOpenWorktreeInNewTab)}
+            />
+          )}
+        </>
       )}
 
       {!branch.remote && (
@@ -220,24 +295,6 @@ export function BranchContextMenu({
         disabled={busy}
         onSelect={() => select(onCreatePullRequest)}
       />
-
-      {worktree && (
-        <>
-          <div className="branch-context-sep" />
-          <MenuItem
-            icon="folder"
-            label="Open Worktree in Finder"
-            disabled={busy}
-            onSelect={() => select(onOpenWorktree)}
-          />
-          <MenuItem
-            icon="external"
-            label="Open Worktree in Terminal"
-            disabled={busy}
-            onSelect={() => select(onOpenWorktreeTerminal)}
-          />
-        </>
-      )}
 
       <div className="branch-context-sep" />
 

@@ -3,28 +3,45 @@ import { api } from './api';
 import { HomeShell } from './components/HomeShell';
 import { Icon } from './components/Icon';
 import { RepoShell } from './components/RepoShell';
+import { TabBar } from './components/TabBar';
 import type { Notify, Repository, View } from './types';
 
-type Location =
-  | { kind: 'home' }
-  | { kind: 'repo'; repoPath: string; view: View; branch?: string };
+type TabView = { view: View; branch?: string };
+type RepoTab = {
+  id: string;
+  repoPath: string;
+  history: TabView[];
+  index: number;
+};
 type Toast = { id: number; kind: 'ok' | 'err'; text: string };
+
+const WORKING: TabView = { view: 'working' };
+
+function newTab(repoPath: string): RepoTab {
+  return {
+    id: typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`,
+    repoPath,
+    history: [WORKING],
+    index: 0,
+  };
+}
 
 export default function App() {
   const [repos, setRepos] = useState<Repository[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshToken, setRefreshToken] = useState(0);
   const [homeSelected, setHomeSelected] = useState<string | null>(null);
-  const [nav, setNav] = useState<{ stack: Location[]; index: number }>({
-    stack: [{ kind: 'home' }],
-    index: 0,
-  });
+  const [tabs, setTabs] = useState<RepoTab[]>([]);
+  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [home, setHome] = useState(true);
   const [isMac, setIsMac] = useState(true);
   const [toast, setToast] = useState<Toast | null>(null);
 
-  const current = nav.stack[nav.index];
-  const canBack = nav.index > 0;
-  const canForward = nav.index < nav.stack.length - 1;
+  const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? null;
+  const current = activeTab ? activeTab.history[activeTab.index] : null;
+  const showRepo = !home && !!activeTab && !!current;
+  const canBack = showRepo && !!activeTab && activeTab.index > 0;
+  const canForward = showRepo && !!activeTab && activeTab.index < activeTab.history.length - 1;
 
   const notify = useCallback<Notify>((kind, text) => {
     setToast({ id: Date.now() + Math.random(), kind, text });
@@ -68,26 +85,114 @@ export default function App() {
     if (!exists && !loading) setHomeSelected(null);
   }, [repos, homeSelected, loading]);
 
-  const navigate = useCallback((location: Location) => {
-    setNav((prev) => {
-      const currentLocation = prev.stack[prev.index];
-      if (JSON.stringify(currentLocation) === JSON.stringify(location)) return prev;
-      const stack = [...prev.stack.slice(0, prev.index + 1), location];
-      return { stack, index: stack.length - 1 };
-    });
+  const navigateTab = useCallback(
+    (location: TabView) => {
+      if (!activeTabId) return;
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== activeTabId) return tab;
+          const currentLocation = tab.history[tab.index];
+          if (
+            currentLocation.view === location.view &&
+            currentLocation.branch === location.branch
+          ) {
+            return tab;
+          }
+          const history = [...tab.history.slice(0, tab.index + 1), location];
+          return { ...tab, history, index: history.length - 1 };
+        }),
+      );
+    },
+    [activeTabId],
+  );
+
+  const activateTab = useCallback((id: string) => {
+    setActiveTabId(id);
+    setHome(false);
   }, []);
-
-  const back = () => setNav((prev) => (prev.index > 0 ? { ...prev, index: prev.index - 1 } : prev));
-  const forward = () =>
-    setNav((prev) =>
-      prev.index < prev.stack.length - 1 ? { ...prev, index: prev.index + 1 } : prev,
-    );
-
-  const goHome = () => navigate({ kind: 'home' });
 
   const openRepo = (path: string) => {
     setHomeSelected(path);
-    navigate({ kind: 'repo', repoPath: path, view: 'working' });
+    setHome(false);
+    const existing = tabs.find((tab) => tab.repoPath === path);
+    if (existing) {
+      setTabs((prev) =>
+        prev.map((tab) =>
+          tab.id === existing.id ? { ...tab, history: [WORKING], index: 0 } : tab,
+        ),
+      );
+      setActiveTabId(existing.id);
+      return;
+    }
+    const tab = newTab(path);
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+  };
+
+  const openWorktreeInNewTab = (path: string) => {
+    setHome(false);
+    const existing = tabs.find((tab) => tab.repoPath === path);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    const tab = newTab(path);
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+  };
+
+  const switchWorktree = (path: string) => {
+    setHome(false);
+    const existing = tabs.find((tab) => tab.repoPath === path);
+    if (existing) {
+      setActiveTabId(existing.id);
+      return;
+    }
+    if (!activeTabId) {
+      openWorktreeInNewTab(path);
+      return;
+    }
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === activeTabId
+          ? { ...tab, repoPath: path, history: [WORKING], index: 0 }
+          : tab,
+      ),
+    );
+  };
+
+  const closeTab = (id: string) => {
+    const index = tabs.findIndex((tab) => tab.id === id);
+    if (index === -1) return;
+    const next = tabs.filter((tab) => tab.id !== id);
+    setTabs(next);
+    if (id !== activeTabId) return;
+    if (next.length === 0) {
+      setActiveTabId(null);
+      setHome(true);
+      return;
+    }
+    setActiveTabId(next[Math.min(index, next.length - 1)].id);
+  };
+
+  const goHome = () => setHome(true);
+  const back = () => {
+    if (!showRepo || !activeTabId) return;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === activeTabId && tab.index > 0 ? { ...tab, index: tab.index - 1 } : tab,
+      ),
+    );
+  };
+  const forward = () => {
+    if (!showRepo || !activeTabId) return;
+    setTabs((prev) =>
+      prev.map((tab) =>
+        tab.id === activeTabId && tab.index < tab.history.length - 1
+          ? { ...tab, index: tab.index + 1 }
+          : tab,
+      ),
+    );
   };
 
   const handleAddRepo = async () => {
@@ -116,8 +221,19 @@ export default function App() {
     );
     if (!confirmed) return;
 
-    if (current.kind === 'repo' && current.repoPath === repo.path) {
-      navigate({ kind: 'home' });
+    const removedTab = tabs.find((tab) => tab.repoPath === repo.path);
+    if (removedTab) {
+      const index = tabs.findIndex((tab) => tab.id === removedTab.id);
+      const next = tabs.filter((tab) => tab.id !== removedTab.id);
+      setTabs(next);
+      if (removedTab.id === activeTabId) {
+        if (next.length === 0) {
+          setActiveTabId(null);
+          setHome(true);
+        } else {
+          setActiveTabId(next[Math.min(index, next.length - 1)].id);
+        }
+      }
     }
     if (homeSelected === repo.path) setHomeSelected(null);
 
@@ -131,16 +247,28 @@ export default function App() {
   };
 
   return (
-    <div className={`app ${isMac ? 'mac' : ''}`}>
-      {current.kind === 'home' ? (
+    <div className={`app ${isMac ? 'mac' : ''} ${tabs.length > 0 ? 'has-tabs' : ''}`}>
+      {tabs.length > 0 && (
+        <TabBar
+          isMac={isMac}
+          tabs={tabs}
+          activeTabId={activeTabId}
+          home={home}
+          onSelect={activateTab}
+          onClose={closeTab}
+          onOpenWorktree={openWorktreeInNewTab}
+        />
+      )}
+
+      {!showRepo || !activeTab || !current ? (
         <HomeShell
           repos={repos}
           selectedRepo={homeSelected}
           isMac={isMac}
           loading={loading}
           refreshToken={refreshToken}
-          canBack={canBack}
-          canForward={canForward}
+          canBack={false}
+          canForward={false}
           notify={notify}
           onSelectRepo={setHomeSelected}
           onOpenRepo={openRepo}
@@ -153,8 +281,8 @@ export default function App() {
         />
       ) : (
         <RepoShell
-          key={current.repoPath}
-          repoPath={current.repoPath}
+          key={`${activeTab.id}:${activeTab.repoPath}`}
+          repoPath={activeTab.repoPath}
           view={current.view}
           branchName={current.branch}
           isMac={isMac}
@@ -164,15 +292,10 @@ export default function App() {
           onBack={back}
           onForward={forward}
           onHome={goHome}
-          onView={(view) => navigate({ kind: 'repo', repoPath: current.repoPath, view })}
-          onSelectBranch={(branch) =>
-            navigate({
-              kind: 'repo',
-              repoPath: current.repoPath,
-              view: 'branch',
-              branch,
-            })
-          }
+          onView={(view) => navigateTab({ view })}
+          onSelectBranch={(branch) => navigateTab({ view: 'branch', branch })}
+          onSwitchWorktree={switchWorktree}
+          onOpenWorktreeInNewTab={openWorktreeInNewTab}
           onAddRepo={handleAddRepo}
         />
       )}
