@@ -232,6 +232,30 @@ async function getStatus(repo) {
 /* Branches                                                            */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Map local branch refs to the worktree path where they are checked out.
+ * `git for-each-ref %(HEAD)` only describes the current worktree, but with
+ * linked worktrees we also want to know which branch each worktree owns.
+ */
+async function getWorktreeBranches(repo) {
+  const r = await git(repo, ['worktree', 'list', '--porcelain']);
+  const byRef = new Map();
+  if (!r.ok) return byRef;
+
+  let worktreePath = '';
+  for (const line of r.stdout.split('\n')) {
+    if (line.startsWith('worktree ')) {
+      worktreePath = line.slice('worktree '.length).trim();
+    } else if (line.startsWith('branch ')) {
+      const ref = line.slice('branch '.length).trim();
+      if (worktreePath && ref) byRef.set(ref, worktreePath);
+    } else if (!line.trim()) {
+      worktreePath = '';
+    }
+  }
+  return byRef;
+}
+
 async function getBranches(repo) {
   const fmt = [
     '%(refname)',
@@ -240,20 +264,30 @@ async function getBranches(repo) {
     '%(upstream:short)',
     '%(committerdate:iso8601)',
     '%(subject)',
-    '%(HEAD)',
     '%(symref)',
   ].join('%09');
 
-  const r = await git(repo, ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes']);
+  const [r, headResult, worktreeBranches, remoteHead, initDefault] = await Promise.all([
+    git(repo, ['for-each-ref', `--format=${fmt}`, 'refs/heads', 'refs/remotes']),
+    git(repo, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    getWorktreeBranches(repo),
+    git(repo, ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD']),
+    git(repo, ['config', '--get', 'init.defaultBranch']),
+  ]);
   if (!r.ok) return [];
+
+  // Resolve HEAD from this worktree instead of trusting %(HEAD): linked
+  // worktrees can otherwise make a second branch look checked out.
+  const currentBranch = headResult.ok ? headResult.stdout.trim() : '';
 
   const branches = [];
   for (const line of r.stdout.split('\n')) {
     if (!line.trim()) continue;
-    const [refname, short, sha, upstream, date, subject, head, symref] = line.split('\t');
+    const [refname, short, sha, upstream, date, subject, symref] = line.split('\t');
     if (!refname || !short) continue;
     if (symref) continue; // skip origin/HEAD style symbolic refs
     const remote = refname.startsWith('refs/remotes/');
+    const current = !remote && short === currentBranch;
     branches.push({
       name: short,
       full: refname,
@@ -262,15 +296,35 @@ async function getBranches(repo) {
       upstream: upstream || '',
       date: date || '',
       subject: subject || '',
-      current: head === '*',
+      current,
+      worktree: remote ? null : worktreeBranches.get(refname) || null,
     });
   }
 
+  // Keep the repository's default branch at the top, then sort the rest
+  // alphabetically. Pins are handled by the UI as a separate section.
+  const localNames = new Set(
+    branches.filter((branch) => !branch.remote).map((branch) => branch.name),
+  );
+  let preferred = '';
+  if (remoteHead.ok && remoteHead.stdout.trim()) {
+    const ref = remoteHead.stdout.trim().replace(/^[^/]+\//, '');
+    if (localNames.has(ref)) preferred = ref;
+  }
+  if (!preferred && initDefault.ok && initDefault.stdout.trim()) {
+    const ref = initDefault.stdout.trim();
+    if (localNames.has(ref)) preferred = ref;
+  }
+  if (!preferred && localNames.has('main')) preferred = 'main';
+  if (!preferred && localNames.has('master')) preferred = 'master';
+
   branches.sort((a, b) => {
     if (a.remote !== b.remote) return a.remote ? 1 : -1;
-    if (a.current !== b.current) return a.current ? -1 : 1;
-    if (a.remote === b.remote) return a.name.localeCompare(b.name);
-    return 0;
+    if (!a.remote) {
+      if (a.name === preferred && b.name !== preferred) return -1;
+      if (b.name === preferred && a.name !== preferred) return 1;
+    }
+    return a.name.localeCompare(b.name);
   });
   return branches;
 }
@@ -958,6 +1012,162 @@ async function checkout(repo, name, remote) {
   return toResult(await git(repo, ['checkout', name]));
 }
 
+/* ------------------------------------------------------------------ */
+/* Branch actions                                                      */
+/* ------------------------------------------------------------------ */
+
+async function branchUpstream(repo, name) {
+  const result = await git(repo, [
+    'for-each-ref',
+    '--format=%(upstream:short)',
+    `refs/heads/${name}`,
+  ]);
+  return result.ok ? result.stdout.trim() : '';
+}
+
+function splitUpstream(upstream) {
+  const slash = (upstream || '').indexOf('/');
+  if (slash === -1) return null;
+  return {
+    remote: upstream.slice(0, slash),
+    branch: upstream.slice(slash + 1),
+  };
+}
+
+async function branchWorktree(repo, name) {
+  const worktrees = await getWorktreeBranches(repo);
+  return worktrees.get(`refs/heads/${name}`) || '';
+}
+
+async function pullBranch(repo, name) {
+  const worktree = await branchWorktree(repo, name);
+  if (!worktree) {
+    return {
+      ok: false,
+      message: `"${name}" is not checked out in a worktree, so it cannot be pulled safely.`,
+    };
+  }
+  return toResult(await git(worktree, ['pull']));
+}
+
+async function pushBranch(repo, name) {
+  const worktree = await branchWorktree(repo, name);
+  if (worktree) return push(worktree);
+
+  const upstream = await branchUpstream(repo, name);
+  const split = splitUpstream(upstream);
+  if (split) {
+    return toResult(await git(repo, ['push', split.remote, `${name}:${split.branch}`]));
+  }
+
+  const remote = await firstRemote(repo);
+  return toResult(await git(repo, ['push', '--set-upstream', remote, name]));
+}
+
+async function forcePushBranch(repo, name) {
+  const worktree = await branchWorktree(repo, name);
+  if (worktree) return forcePush(worktree);
+
+  const upstream = await branchUpstream(repo, name);
+  const split = splitUpstream(upstream);
+  const remote = split ? split.remote : await firstRemote(repo);
+  const refspec = split ? `${name}:${split.branch}` : name;
+  const args = ['push', '--force-with-lease'];
+  if (!upstream) args.push('--set-upstream');
+  args.push(remote, refspec);
+  return toResult(await git(repo, args));
+}
+
+async function renameBranch(repo, name, nextName) {
+  const trimmed = (nextName || '').trim();
+  if (!trimmed) return { ok: false, message: 'Branch name is required.' };
+  if (trimmed === name) return { ok: true, message: '' };
+  return toResult(await git(repo, ['branch', '-m', name, trimmed]));
+}
+
+function parseRemoteUrl(raw) {
+  const value = (raw || '').trim();
+  if (!value) return null;
+
+  // SCP-like syntax: git@github.com:owner/repo.git
+  if (!value.includes('://')) {
+    const match = value.match(/^(?:[^@/]+@)?([^:/]+):(.+)$/);
+    if (match) return { host: match[1], path: match[2] };
+    return null;
+  }
+
+  try {
+    const parsed = new URL(value);
+    if (!['http:', 'https:', 'ssh:', 'git:'].includes(parsed.protocol)) return null;
+    return { host: parsed.host, path: parsed.pathname.replace(/^\/+/, '') };
+  } catch {
+    return null;
+  }
+}
+
+function pullRequestTarget(raw) {
+  const parsed = parseRemoteUrl(raw);
+  if (!parsed) return null;
+  const repoPath = parsed.path.replace(/\/+$/, '').replace(/\.git$/i, '');
+  const host = parsed.host.toLowerCase();
+  const provider = host.includes('github')
+    ? 'github'
+    : host.includes('gitlab')
+      ? 'gitlab'
+      : host.includes('bitbucket')
+        ? 'bitbucket'
+        : '';
+  if (!provider || !repoPath) return null;
+  return { provider, host: parsed.host, repoPath };
+}
+
+async function pullRequestUrl(repo, branch, remoteBranch = false) {
+  const name = (branch || '').trim();
+  if (!name) return { ok: false, message: 'Select a branch.' };
+
+  let remote = '';
+  let source = name;
+  if (remoteBranch) {
+    const slash = name.indexOf('/');
+    if (slash === -1) return { ok: false, message: 'Could not determine the remote branch.' };
+    remote = name.slice(0, slash);
+    source = name.slice(slash + 1);
+  } else {
+    const split = splitUpstream(await branchUpstream(repo, name));
+    if (split) {
+      remote = split.remote;
+      source = split.branch;
+    }
+  }
+  if (!remote) remote = await firstRemote(repo);
+
+  const urlResult = await git(repo, ['remote', 'get-url', remote]);
+  if (!urlResult.ok) {
+    return { ok: false, message: `Could not read the URL for remote "${remote}".` };
+  }
+
+  const target = pullRequestTarget(urlResult.stdout);
+  if (!target) {
+    return {
+      ok: false,
+      message: `Creating pull requests is only supported for GitHub, GitLab, and Bitbucket remotes (${remote}).`,
+    };
+  }
+
+  const encoded = encodeURIComponent(source);
+  let url;
+  if (target.provider === 'gitlab') {
+    url = `https://${target.host}/${target.repoPath}/-/merge_requests/new?merge_request%5Bsource_branch%5D=${encoded}`;
+  } else if (target.provider === 'bitbucket') {
+    url = `https://${target.host}/${target.repoPath}/pull-requests/new?source=${encoded}`;
+  } else {
+    const sourcePath = source.split('/').map(encodeURIComponent).join('/');
+    url = `https://${target.host}/${target.repoPath}/compare/${sourcePath}?expand=1`;
+  }
+
+  return { ok: true, message: url, url };
+}
+
 async function createBranch(repo, name) {
   const trimmed = (name || '').trim();
   if (!trimmed) return { ok: false, message: 'Branch name is required.' };
@@ -1062,4 +1272,9 @@ module.exports = {
   checkout,
   createBranch,
   deleteBranch,
+  pullBranch,
+  pushBranch,
+  forcePushBranch,
+  renameBranch,
+  pullRequestUrl,
 };

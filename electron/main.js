@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('path');
+const { spawn } = require('child_process');
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu, screen, nativeTheme } = require('electron');
 
 const git = require('./git');
@@ -59,6 +60,8 @@ const REPO_FN = {
   'repo:tags': (repo) => git.getTags(repo),
   'repo:remotes': (repo) => git.getRemotes(repo),
   'repo:identity': (repo) => git.getIdentity(repo),
+  'repo:pinnedBranches': (repo) => store.getPinnedBranches(repo),
+  'repo:setBranchPinned': (repo, name, pinned) => store.setBranchPinned(repo, name, pinned),
   'repo:fileDiff': (repo, filePath, untracked) => git.getFileDiff(repo, filePath, untracked),
   'repo:commitDiff': (repo, hash) => git.getCommitDiff(repo, hash),
   'repo:stashDiff': (repo, ref) => git.getStashDiff(repo, ref),
@@ -100,8 +103,46 @@ const REPO_FN = {
   'repo:checkout': (repo, name, remote) => git.checkout(repo, name, remote),
   'repo:createBranch': (repo, name) => git.createBranch(repo, name),
   'repo:deleteBranch': (repo, name, options) => git.deleteBranch(repo, name, options),
+  'repo:pullBranch': (repo, name) => git.pullBranch(repo, name),
+  'repo:pushBranch': (repo, name) => git.pushBranch(repo, name),
+  'repo:forcePushBranch': (repo, name) => git.forcePushBranch(repo, name),
+  'repo:renameBranch': (repo, name, nextName) => git.renameBranch(repo, name, nextName),
+  'repo:createPullRequest': async (repo, name, remote) => {
+    const result = await git.pullRequestUrl(repo, name, remote);
+    if (!result.ok) return result;
+    try {
+      await shell.openExternal(result.url);
+      return { ok: true, message: `Opened ${result.url}` };
+    } catch (error) {
+      return { ok: false, message: String(error?.message || error) };
+    }
+  },
   'repo:openFolder': (repo) => shell.openPath(repo).then(() => ({ ok: true, message: '' })),
 };
+
+function openTerminal(target) {
+  if (!target) return { ok: false, message: 'No folder to open.' };
+
+  if (process.platform === 'darwin') {
+    spawn('open', ['-a', 'Terminal', target], { detached: true, stdio: 'ignore' }).unref();
+    return { ok: true, message: '' };
+  }
+
+  if (process.platform === 'win32') {
+    spawn('cmd', ['/c', 'start', '', 'cmd', '/K', 'cd', '/d', target], {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+    }).unref();
+    return { ok: true, message: '' };
+  }
+
+  spawn('x-terminal-emulator', ['-e', `cd '${String(target).replace(/'/g, `'\\''`)}' && exec bash`], {
+    detached: true,
+    stdio: 'ignore',
+  }).unref();
+  return { ok: true, message: '' };
+}
 
 const handlers = {
   'repos:list': () => store.listRepositories(),
@@ -129,6 +170,12 @@ const handlers = {
     return { ...result, repository: added.repository };
   },
   'app:platform': () => process.platform,
+  'app:openPath': async (target) => {
+    if (!target) return { ok: false, message: 'No folder to open.' };
+    const error = await shell.openPath(target);
+    return error ? { ok: false, message: error } : { ok: true, message: '' };
+  },
+  'app:openTerminal': (target) => openTerminal(target),
 };
 
 ipcMain.handle('api', async (_event, channel, args) => {

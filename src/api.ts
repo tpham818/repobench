@@ -31,6 +31,9 @@ export const api = {
 
   status: (repo: string) => invoke<Status>('repo:status', repo),
   branches: (repo: string) => invoke<Branch[]>('repo:branches', repo),
+  pinnedBranches: (repo: string) => invoke<string[]>('repo:pinnedBranches', repo),
+  setBranchPinned: (repo: string, name: string, pinned: boolean) =>
+    invoke<ActionResult>('repo:setBranchPinned', repo, name, pinned),
   log: (repo: string, limit = 300, ref = 'HEAD') => invoke<Commit[]>('repo:log', repo, limit, ref),
   tags: (repo: string) => invoke<Tag[]>('repo:tags', repo),
   remotes: (repo: string) => invoke<Remote[]>('repo:remotes', repo),
@@ -97,6 +100,16 @@ export const api = {
   ) => invoke<ActionResult>('repo:createBranchAt', repo, name, ref, options),
   checkout: (repo: string, name: string, remote: boolean) =>
     invoke<ActionResult>('repo:checkout', repo, name, remote),
+  pushBranch: (repo: string, name: string) =>
+    invoke<ActionResult>('repo:pushBranch', repo, name),
+  pullBranch: (repo: string, name: string) =>
+    invoke<ActionResult>('repo:pullBranch', repo, name),
+  forcePushBranch: (repo: string, name: string) =>
+    invoke<ActionResult>('repo:forcePushBranch', repo, name),
+  renameBranch: (repo: string, name: string, nextName: string) =>
+    invoke<ActionResult>('repo:renameBranch', repo, name, nextName),
+  createPullRequest: (repo: string, name: string, remote: boolean) =>
+    invoke<ActionResult>('repo:createPullRequest', repo, name, remote),
   createBranch: (repo: string, name: string) =>
     invoke<ActionResult>('repo:createBranch', repo, name),
   deleteBranch: (
@@ -122,4 +135,6 @@ export const api = {
       repository?: { id: string; name: string; path: string };
     }>('repos:clone', url, parentDir, name),
   openFolder: (repo: string) => invoke<ActionResult>('repo:openFolder', repo),
+  openPath: (target: string) => invoke<ActionResult>('app:openPath', target),
+  openTerminal: (target: string) => invoke<ActionResult>('app:openTerminal', target),
 };

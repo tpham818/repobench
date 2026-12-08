@@ -29,6 +29,7 @@ export type Branch = {
   date: string;
   subject: string;
   current: boolean;
+  worktree: string | null;
 };
 
 export type Commit = {

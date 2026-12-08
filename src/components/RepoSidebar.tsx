@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import type { Branch, Remote, Stash, Status, Tag, View } from '../types';
+import { basename } from '../util';
 import { Icon } from './Icon';
 
 function SideItem({
@@ -28,6 +29,7 @@ export function RepoSidebar({
   view,
   status,
   branches,
+  pinnedBranches,
   stashes,
   tags,
   remotes,
@@ -35,6 +37,7 @@ export function RepoSidebar({
   selectedBranch,
   onView,
   onSelectBranch,
+  onCheckoutBranch,
   onBranchMenu,
   onRequestCreateBranch,
   onCreateTag,
@@ -48,6 +51,7 @@ export function RepoSidebar({
   view: View;
   status: Status | null;
   branches: Branch[];
+  pinnedBranches: string[];
   stashes: Stash[];
   tags: Tag[];
   remotes: Remote[];
@@ -55,6 +59,7 @@ export function RepoSidebar({
   selectedBranch?: string | null;
   onView: (view: View) => void;
   onSelectBranch: (branch: Branch) => void;
+  onCheckoutBranch: (branch: Branch) => void;
   onBranchMenu: (branch: Branch, anchor: { x: number; y: number }) => void;
   onRequestCreateBranch: () => void;
   onCreateTag: (name: string) => void;
@@ -76,7 +81,75 @@ export function RepoSidebar({
   } | null>(null);
 
   const locals = branches.filter((branch) => !branch.remote);
+  const pinnedSet = new Set(pinnedBranches);
+  const pinnedLocals = locals.filter((branch) => pinnedSet.has(branch.name));
+  const unpinnedLocals = locals.filter((branch) => !pinnedSet.has(branch.name));
   const currentBranch = status?.branch ?? null;
+
+  const renderBranch = (branch: Branch) => {
+    const current = branch.name === currentBranch && !branch.remote;
+    const worktree = current ? null : branch.worktree;
+    const selected = selectedBranch === branch.name;
+    const title = current
+      ? `${branch.name} — currently checked out`
+      : worktree
+        ? `${branch.name} — checked out in worktree ${worktree}`
+        : `${branch.name} — show history (double-click to check out)`;
+    return (
+      <div
+        className="side-branch-wrap"
+        key={branch.full}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          if (busy) return;
+          onBranchMenu(branch, { x: event.clientX, y: event.clientY });
+        }}
+      >
+        <button
+          className={`side-branch ${current ? 'current' : ''} ${
+            selected ? 'selected' : ''
+          } ${worktree ? 'in-worktree' : ''}`}
+          title={title}
+          disabled={busy}
+          onClick={() => onSelectBranch(branch)}
+          onDoubleClick={() => {
+            if (busy || current || worktree) return;
+            onCheckoutBranch(branch);
+          }}
+        >
+          <Icon name={worktree ? 'worktree' : 'branch'} size={15} />
+          <span className="side-label">{branch.name}</span>
+          {current && (
+            <span className="branch-sync">
+              {status && status.ahead > 0 && <>↑{status.ahead}</>}
+              {status && status.behind > 0 && <>↓{status.behind}</>}
+            </span>
+          )}
+          {worktree && (
+            <span
+              className="worktree-badge"
+              title={`Checked out in worktree “${basename(worktree)}”`}
+            >
+              WT
+            </span>
+          )}
+          {current && <span className="head-badge">HEAD</span>}
+        </button>
+        <button
+          className="icon-btn branch-more"
+          title="Branch actions"
+          disabled={busy}
+          onClick={(event) => {
+            event.stopPropagation();
+            const rect = event.currentTarget.getBoundingClientRect();
+            onBranchMenu(branch, { x: rect.left, y: rect.bottom });
+          }}
+        >
+          <Icon name="more" size={14} />
+        </button>
+      </div>
+    );
+  };
 
   const createTag = () => {
     if (!tagName.trim()) return;
@@ -123,6 +196,17 @@ export function RepoSidebar({
           />
         </div>
 
+        {pinnedLocals.length > 0 && (
+          <div className="side-section">
+            <div className="side-heading">
+              <Icon name="pin" size={12} />
+              <span>Pinned</span>
+              <span className="side-count">{pinnedLocals.length}</span>
+            </div>
+            {pinnedLocals.map(renderBranch)}
+          </div>
+        )}
+
         <div className="side-section">
           <div className="side-heading with-action">
             <span>Branches</span>
@@ -135,42 +219,7 @@ export function RepoSidebar({
             </button>
           </div>
 
-          {locals.map((branch) => {
-            const current = branch.name === currentBranch || branch.current;
-            const selected = selectedBranch === branch.name;
-            return (
-              <div className="side-branch-wrap" key={branch.full}>
-                <button
-                  className={`side-branch ${current ? 'current' : ''} ${selected ? 'selected' : ''}`}
-                  title={`${branch.name} — show history`}
-                  disabled={busy}
-                  onClick={() => onSelectBranch(branch)}
-                >
-                  <Icon name="branch" size={15} />
-                  <span className="side-label">{branch.name}</span>
-                  {current && (
-                    <span className="branch-sync">
-                      {status && status.ahead > 0 && <>↑{status.ahead}</>}
-                      {status && status.behind > 0 && <>↓{status.behind}</>}
-                    </span>
-                  )}
-                  {current && <span className="head-badge">HEAD</span>}
-                </button>
-                <button
-                  className="icon-btn branch-more"
-                  title="Branch actions"
-                  disabled={busy}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    onBranchMenu(branch, { x: rect.left, y: rect.bottom });
-                  }}
-                >
-                  <Icon name="more" size={14} />
-                </button>
-              </div>
-            );
-          })}
+          {unpinnedLocals.map(renderBranch)}
           {locals.length === 0 && <div className="side-empty">No local branches</div>}
         </div>
 

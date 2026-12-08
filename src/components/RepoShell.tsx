@@ -17,6 +17,7 @@ import type {
   View,
 } from '../types';
 import { basename, pluralize } from '../util';
+import { BranchContextMenu } from './BranchContextMenu';
 import { BranchMenu } from './BranchMenu';
 import { HistoryView } from './HistoryView';
 import { RepoSidebar } from './RepoSidebar';
@@ -58,6 +59,7 @@ export function RepoShell({
 }) {
   const [status, setStatus] = useState<Status | null>(null);
   const [branches, setBranches] = useState<Branch[]>([]);
+  const [pinnedBranches, setPinnedBranches] = useState<string[]>([]);
   const [commits, setCommits] = useState<Commit[]>([]);
   const [branchCommits, setBranchCommits] = useState<Commit[]>([]);
   const [stashes, setStashes] = useState<Stash[]>([]);
@@ -103,21 +105,39 @@ export function RepoShell({
   const [stashDeleteAfter, setStashDeleteAfter] = useState(false);
 
   const [branchAnchor, setBranchAnchor] = useState<{ x: number; y: number } | null>(null);
+  const [branchContext, setBranchContext] = useState<{
+    branch: Branch;
+    anchor: { x: number; y: number };
+  } | null>(null);
+  const [renameBranchTarget, setRenameBranchTarget] = useState<Branch | null>(null);
+  const [renameBranchName, setRenameBranchName] = useState('');
+  const [tagTarget, setTagTarget] = useState<{ ref: string; label: string } | null>(null);
+  const [tagTargetName, setTagTargetName] = useState('');
 
   const refresh = useCallback(async () => {
     try {
-      const [nextStatus, nextBranches, nextCommits, nextStashes, nextTags, nextRemotes, nextIdentity] =
-        await Promise.all([
-          api.status(repoPath),
-          api.branches(repoPath),
-          api.log(repoPath, 300),
-          api.stashList(repoPath),
-          api.tags(repoPath),
-          api.remotes(repoPath),
-          api.identity(repoPath),
-        ]);
+      const [
+        nextStatus,
+        nextBranches,
+        nextPinnedBranches,
+        nextCommits,
+        nextStashes,
+        nextTags,
+        nextRemotes,
+        nextIdentity,
+      ] = await Promise.all([
+        api.status(repoPath),
+        api.branches(repoPath),
+        api.pinnedBranches(repoPath),
+        api.log(repoPath, 300),
+        api.stashList(repoPath),
+        api.tags(repoPath),
+        api.remotes(repoPath),
+        api.identity(repoPath),
+      ]);
       setStatus(nextStatus);
       setBranches(nextBranches);
+      setPinnedBranches(nextPinnedBranches);
       setCommits(nextCommits);
       setStashes(nextStashes);
       setTags(nextTags);
@@ -399,6 +419,14 @@ export function RepoShell({
   };
 
   const handleCheckout = (branch: Branch) => {
+    if (!branch.remote && branch.name === status?.branch) return;
+    if (!branch.remote && branch.worktree) {
+      notify(
+        'err',
+        `"${branch.name}" is already checked out in worktree ${branch.worktree}.`,
+      );
+      return;
+    }
     if ((status?.files.length ?? 0) > 0) {
       const confirmed = window.confirm(
         `Check out "${branch.name}" with uncommitted changes? Git may carry them to the new branch or refuse the checkout.`,
@@ -406,6 +434,97 @@ export function RepoShell({
       if (!confirmed) return;
     }
     run(() => api.checkout(repoPath, branch.name, branch.remote), `Checked out ${branch.name}`);
+  };
+
+  const handleBranchPull = (branch: Branch) =>
+    run(() => api.pullBranch(repoPath, branch.name), `Pulled ${branch.name}`);
+
+  const handleBranchPush = (branch: Branch) =>
+    run(() => api.pushBranch(repoPath, branch.name), `Pushed ${branch.name}`);
+
+  const handleBranchForcePush = (branch: Branch) => {
+    const confirmed = window.confirm(
+      `Force push "${branch.name}" with lease?\n\nThis overwrites the remote branch, but only if it has not changed since your last fetch.`,
+    );
+    if (!confirmed) return;
+    run(() => api.forcePushBranch(repoPath, branch.name), `Force pushed ${branch.name}`);
+  };
+
+  const openRenameBranch = (branch: Branch) => {
+    setRenameBranchTarget(branch);
+    setRenameBranchName(branch.name);
+  };
+
+  const confirmRenameBranch = async () => {
+    if (!renameBranchTarget || busy) return;
+    const target = renameBranchTarget;
+    const nextName = renameBranchName.trim();
+    if (!nextName || nextName === target.name) {
+      setRenameBranchTarget(null);
+      return;
+    }
+    const result = await run(
+      () => api.renameBranch(repoPath, target.name, nextName),
+      `Renamed ${target.name} to ${nextName}`,
+    );
+    if (result.ok) {
+      setRenameBranchTarget(null);
+      if (branchName === target.name) onSelectBranch(nextName);
+    }
+  };
+
+  const openCreateTagFrom = (branch: Branch) => {
+    setTagTarget({ ref: branch.name, label: branch.name });
+    setTagTargetName('');
+  };
+
+  const confirmCreateTagFrom = async () => {
+    if (!tagTarget || busy || !tagTargetName.trim()) return;
+    const name = tagTargetName.trim();
+    const target = tagTarget;
+    const result = await run(
+      () => api.createTagAt(repoPath, name, target.ref),
+      `Created tag ${name}`,
+    );
+    if (result.ok) setTagTarget(null);
+  };
+
+  const handleCreatePullRequest = (branch: Branch) =>
+    run(
+      () => api.createPullRequest(repoPath, branch.name, branch.remote),
+      'Opened pull request page',
+    );
+
+  const handleCopyBranchName = async (branch: Branch) => {
+    try {
+      await navigator.clipboard.writeText(branch.name);
+      notify('ok', `Copied ${branch.name}`);
+    } catch {
+      notify('err', 'Could not copy to the clipboard.');
+    }
+  };
+
+  const handleTogglePin = async (branch: Branch) => {
+    const isPinned = pinnedBranches.includes(branch.name);
+    const result = await run(
+      () => api.setBranchPinned(repoPath, branch.name, !isPinned),
+      isPinned ? `Unpinned ${branch.name}` : `Pinned ${branch.name}`,
+    );
+    if (result.ok) {
+      setPinnedBranches((prev) =>
+        isPinned ? prev.filter((name) => name !== branch.name) : [...prev, branch.name],
+      );
+    }
+  };
+
+  const handleOpenWorktree = (branch: Branch) => {
+    if (!branch.worktree) return;
+    run(() => api.openPath(branch.worktree as string), 'Opened worktree');
+  };
+
+  const handleOpenWorktreeTerminal = (branch: Branch) => {
+    if (!branch.worktree) return;
+    run(() => api.openTerminal(branch.worktree as string), 'Opened worktree in Terminal');
   };
 
   const handleMerge = (branch: Branch) => {
@@ -454,9 +573,11 @@ export function RepoShell({
     if (result.ok) setDeleteBranchTarget(null);
   };
 
-  const openCreateBranch = () => {
+  const openCreateBranch = (parent?: string) => {
     setNewBranchName('');
-    setNewBranchParent(status?.branch || branches.find((item) => !item.remote)?.name || 'HEAD');
+    setNewBranchParent(
+      parent || status?.branch || branches.find((item) => !item.remote)?.name || 'HEAD',
+    );
     setNewBranchCheckout(true);
     setBranchPromptOpen(true);
   };
@@ -692,6 +813,7 @@ export function RepoShell({
           view={view}
           status={status}
           branches={branches}
+          pinnedBranches={pinnedBranches}
           stashes={stashes}
           tags={tags}
           remotes={remotes}
@@ -699,8 +821,9 @@ export function RepoShell({
           selectedBranch={view === 'branch' ? branchName ?? null : null}
           onView={onView}
           onSelectBranch={(branchItem) => onSelectBranch(branchItem.name)}
-          onBranchMenu={(branchItem, anchor) => setBranchAnchor(anchor)}
-          onRequestCreateBranch={openCreateBranch}
+          onCheckoutBranch={handleCheckout}
+          onBranchMenu={(branchItem, anchor) => setBranchContext({ branch: branchItem, anchor })}
+          onRequestCreateBranch={() => openCreateBranch()}
           onCreateTag={handleCreateTag}
           onDeleteTag={handleDeleteTag}
           onAddRemote={handleAddRemote}
@@ -816,6 +939,31 @@ export function RepoShell({
           onMerge={handleMerge}
           onDelete={handleDeleteBranch}
           onCreateRequest={openCreateBranch}
+        />
+      )}
+
+      {branchContext && (
+        <BranchContextMenu
+          branch={branchContext.branch}
+          currentBranch={status?.branch ?? null}
+          anchor={branchContext.anchor}
+          busy={busy}
+          pinned={pinnedBranches.includes(branchContext.branch.name)}
+          onClose={() => setBranchContext(null)}
+          onCheckout={handleCheckout}
+          onPin={handleTogglePin}
+          onPull={handleBranchPull}
+          onPush={handleBranchPush}
+          onForcePush={handleBranchForcePush}
+          onMerge={handleMerge}
+          onRename={openRenameBranch}
+          onDelete={handleDeleteBranch}
+          onCreateBranch={(branch) => openCreateBranch(branch.name)}
+          onCreateTag={openCreateTagFrom}
+          onCreatePullRequest={handleCreatePullRequest}
+          onOpenWorktree={handleOpenWorktree}
+          onOpenWorktreeTerminal={handleOpenWorktreeTerminal}
+          onCopyName={handleCopyBranchName}
         />
       )}
 
@@ -1076,6 +1224,100 @@ export function RepoShell({
                 onClick={confirmCreateBranch}
               >
                 Create Branch
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renameBranchTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setRenameBranchTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Rename Branch</div>
+            <p className="modal-copy">
+              Rename <strong>{renameBranchTarget.name}</strong>. Worktrees that have this branch
+              checked out will keep working with the new name.
+            </p>
+            <input
+              className="text-input"
+              autoFocus
+              placeholder="Branch name"
+              value={renameBranchName}
+              spellCheck={false}
+              onChange={(event) => setRenameBranchName(event.target.value)}
+              onFocus={(event) => event.currentTarget.select()}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  confirmRenameBranch();
+                }
+                if (event.key === 'Escape' && !busy) setRenameBranchTarget(null);
+              }}
+            />
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setRenameBranchTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !renameBranchName.trim()}
+                onClick={confirmRenameBranch}
+              >
+                Rename
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tagTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setTagTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Create Tag</div>
+            <p className="modal-copy">
+              Create a tag at <strong>{tagTarget.label}</strong>.
+            </p>
+            <input
+              className="text-input"
+              autoFocus
+              placeholder="Tag name"
+              value={tagTargetName}
+              spellCheck={false}
+              onChange={(event) => setTagTargetName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  confirmCreateTagFrom();
+                }
+                if (event.key === 'Escape' && !busy) setTagTarget(null);
+              }}
+            />
+            <div className="modal-actions">
+              <button className="btn" disabled={busy} onClick={() => setTagTarget(null)}>
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !tagTargetName.trim()}
+                onClick={confirmCreateTagFrom}
+              >
+                Create Tag
               </button>
             </div>
           </div>

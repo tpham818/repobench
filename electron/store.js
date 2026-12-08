@@ -26,6 +26,19 @@ function writeStore(data) {
   fs.writeFileSync(file, JSON.stringify(data, null, 2), 'utf8');
 }
 
+function normalizePinnedBranches(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const result = {};
+  for (const [repoPath, names] of Object.entries(value)) {
+    if (typeof repoPath !== 'string' || !Array.isArray(names)) continue;
+    const cleaned = [
+      ...new Set(names.filter((name) => typeof name === 'string' && name.trim())),
+    ];
+    if (cleaned.length > 0) result[repoPath] = cleaned;
+  }
+  return result;
+}
+
 /**
  * Normalize both the current repository format and the older parent-folder
  * ("projects") format into a single repository list.
@@ -37,6 +50,7 @@ function normalizeStore(data) {
     return {
       repositories: data.repositories,
       windowState: data.windowState || null,
+      pinnedBranches: normalizePinnedBranches(data.pinnedBranches),
     };
   }
 
@@ -61,6 +75,7 @@ function normalizeStore(data) {
     return {
       repositories: [...paths].map(makeRepository),
       windowState: data.windowState || null,
+      pinnedBranches: normalizePinnedBranches(data.pinnedBranches),
     };
   }
 
@@ -76,7 +91,7 @@ function readStore() {
     /* fall through to the empty store */
   }
 
-  return { repositories: [], windowState: null };
+  return { repositories: [], windowState: null, pinnedBranches: {} };
 }
 
 function listRepositories() {
@@ -141,6 +156,34 @@ function setWindowState(bounds) {
   writeStore(data);
 }
 
+function getPinnedBranches(repoPath) {
+  if (!repoPath) return [];
+  return readStore().pinnedBranches[path.resolve(repoPath)] || [];
+}
+
+function setBranchPinned(repoPath, name, pinned) {
+  const trimmed = typeof name === 'string' ? name.trim() : '';
+  if (!repoPath || !trimmed) {
+    return { ok: false, message: 'A repository and branch name are required.' };
+  }
+
+  const key = path.resolve(repoPath);
+  const data = readStore();
+  const current = new Set(data.pinnedBranches[key] || []);
+  if (pinned) current.add(trimmed);
+  else current.delete(trimmed);
+
+  const pinnedBranches = { ...data.pinnedBranches };
+  if (current.size > 0) pinnedBranches[key] = [...current];
+  else delete pinnedBranches[key];
+
+  writeStore({ ...data, pinnedBranches });
+  return {
+    ok: true,
+    message: pinned ? `Pinned ${trimmed}` : `Unpinned ${trimmed}`,
+  };
+}
+
 function isRepoPath(p) {
   return typeof p === 'string' && isRepo(p);
 }
@@ -151,5 +194,7 @@ module.exports = {
   removeRepository,
   getWindowState,
   setWindowState,
+  getPinnedBranches,
+  setBranchPinned,
   isRepoPath,
 };

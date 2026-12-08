@@ -65,19 +65,27 @@ export function BranchMenu({
         <div className="branch-menu-section">Local</div>
         {locals.map((branch) => {
           const current = branch.name === currentBranch;
+          const worktree = current ? null : branch.worktree;
           return (
             <div className={`branch-menu-row ${current ? 'current' : ''}`} key={branch.full}>
               <button
                 className="branch-menu-name"
-                disabled={current || busy}
+                disabled={current || busy || !!worktree}
                 onClick={() => {
                   onCheckout(branch);
                   onClose();
                 }}
-                title={current ? 'Currently checked out' : `Check out ${branch.name}`}
+                title={
+                  current
+                    ? 'Currently checked out'
+                    : worktree
+                      ? `Checked out in worktree ${worktree}`
+                      : `Check out ${branch.name}`
+                }
               >
-                <Icon name="branch" size={14} />
+                <Icon name={worktree ? 'worktree' : 'branch'} size={14} />
                 <span className="branch-menu-label">{branch.name}</span>
+                {worktree && <span className="worktree-badge">WT</span>}
                 {current && <span className="head-badge">HEAD</span>}
               </button>
               <span className="branch-menu-actions">

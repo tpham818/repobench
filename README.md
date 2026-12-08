@@ -32,8 +32,13 @@ credential helpers, and `gitconfig`.
 - **Revert & undo** — revert one or several commits with an option to commit automatically or leave
   the changes staged, or undo the last commit and keep its changes staged
 - **Branches** — the sidebar branch list is selectable; choosing a branch opens its own commit
-  history and commit diffs. Create asks for name, parent, and checkout; merge offers squash,
-  merge-commit, and commit options; delete offers tracked-remote and force options.
+  history and commit diffs. Right-click a branch (or use its ••• button) for pin/unpin, check out,
+  pull/push/force-push-with-lease, rename, merge/delete, create branch/tag/pull request, copy name,
+  and worktree actions. Double-click a branch to check it out. Pinned branches appear in a separate
+  section above the branch list. Branches checked out in another
+  worktree are marked `WT` instead of `HEAD`, so only the current worktree's branch shows `HEAD`.
+  Create asks for name, parent, and checkout; merge offers squash, merge-commit, and commit options;
+  delete offers tracked-remote and force options.
 - **Tags & remotes** — create/delete tags and add/edit/remove remotes from the sidebar
 - **Stashes** — save with a name and optional untracked files; apply with restore-staging-area and
   delete-after-apply options; delete stashes from the list
