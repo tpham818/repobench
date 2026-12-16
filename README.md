@@ -45,11 +45,13 @@ credential helpers, and `gitconfig`.
   worktree's branch shows `HEAD`.
   Create asks for name, parent, and checkout; merge offers squash, merge-commit, and commit options;
   delete offers tracked-remote and force options.
-- **Worktree tabs** — the window tab strip keeps one tab per open repository or linked worktree. Open
-  a worktree in a new tab from a branch's context menu, or use the tab strip's + menu. Checking out a
-  worktree branch switches the current tab to that worktree; closing the last tab returns to
-  Repositories. Back/Forward are tracked per tab.
-- **Tags & remotes** — create/delete tags and add/edit/remove remotes from the sidebar
+- **Worktree tabs** — the window tab strip keeps one tab per open repository or linked worktree. The
+  sidebar lists every worktree under Remotes; click one to open it in a tab (or focus its existing
+  tab). Checking out a worktree branch switches the current tab to that worktree; closing the last
+  tab returns to Repositories. Back/Forward are tracked per tab.
+- **Tags & remotes** — create/delete tags and add/edit/remove remotes from the sidebar. Each remote
+  expands to its fetched branches; right-click a remote branch to pull, track, create a new branch
+  or pull request from it, or rename/delete it on the remote.
 - **Stashes** — save with a name and optional untracked files; apply with restore-staging-area and
   delete-after-apply options; delete stashes from the list
 - **Sync** — fetch, pull, push, and pull-then-push sync. Fetch updates remote-tracking branches and

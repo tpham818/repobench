@@ -108,6 +108,11 @@ const REPO_FN = {
   'repo:pushBranch': (repo, name) => git.pushBranch(repo, name),
   'repo:forcePushBranch': (repo, name) => git.forcePushBranch(repo, name),
   'repo:renameBranch': (repo, name, nextName) => git.renameBranch(repo, name, nextName),
+  'repo:pullRemoteBranch': (repo, name) => git.pullRemoteBranch(repo, name),
+  'repo:trackRemoteBranch': (repo, name) => git.trackRemoteBranch(repo, name),
+  'repo:renameRemoteBranch': (repo, name, nextName) =>
+    git.renameRemoteBranch(repo, name, nextName),
+  'repo:deleteRemoteBranch': (repo, name) => git.deleteRemoteBranch(repo, name),
   'repo:createPullRequest': async (repo, name, remote) => {
     const result = await git.pullRequestUrl(repo, name, remote);
     if (!result.ok) return result;

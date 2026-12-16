@@ -1155,6 +1155,105 @@ async function renameBranch(repo, name, nextName) {
   return toResult(await git(repo, ['branch', '-m', name, trimmed]));
 }
 
+function splitRemoteBranch(name) {
+  const slash = (name || '').indexOf('/');
+  if (slash === -1) return null;
+  return {
+    remote: name.slice(0, slash),
+    branch: name.slice(slash + 1),
+  };
+}
+
+/** Local branches whose upstream is the given remote branch. */
+async function localBranchesTracking(repo, remoteBranch) {
+  const r = await git(repo, [
+    'for-each-ref',
+    '--format=%(refname:short)%09%(upstream:short)',
+    'refs/heads',
+  ]);
+  if (!r.ok) return [];
+  return r.stdout
+    .split('\n')
+    .map((line) => line.split('\t'))
+    .filter(([ref, upstream]) => ref && upstream === remoteBranch)
+    .map(([ref]) => ref);
+}
+
+async function pullRemoteBranch(repo, name) {
+  const split = splitRemoteBranch(name);
+  if (!split) return { ok: false, message: 'Could not determine the remote branch.' };
+
+  // Prefer pulling the local branch that tracks this remote branch, in the
+  // worktree where it is checked out. Otherwise just fetch the remote ref.
+  const tracking = await localBranchesTracking(repo, name);
+  for (const local of tracking) {
+    const worktree = await branchWorktree(repo, local);
+    if (worktree) return toResult(await git(worktree, ['pull']));
+  }
+
+  const result = await git(repo, ['fetch', split.remote, split.branch]);
+  if (result.ok) return { ok: true, message: `Fetched ${name}` };
+  return toResult(result);
+}
+
+async function trackRemoteBranch(repo, name) {
+  const split = splitRemoteBranch(name);
+  if (!split) return { ok: false, message: 'Could not determine the remote branch.' };
+  const local = split.branch;
+
+  const exists = await git(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${local}`]);
+  if (exists.ok) {
+    const r = await git(repo, ['branch', `--set-upstream-to=${name}`, local]);
+    if (r.ok) return { ok: true, message: `${local} now tracks ${name}` };
+    return toResult(r);
+  }
+
+  const r = await git(repo, ['branch', '--track', local, name]);
+  if (r.ok) return { ok: true, message: `Created ${local} tracking ${name}` };
+  return toResult(r);
+}
+
+async function renameRemoteBranch(repo, name, nextName) {
+  const split = splitRemoteBranch(name);
+  if (!split) return { ok: false, message: 'Could not determine the remote branch.' };
+  const trimmed = (nextName || '').trim();
+  if (!trimmed) return { ok: false, message: 'Branch name is required.' };
+  if (trimmed === split.branch) return { ok: true, message: '' };
+
+  const pushResult = await git(repo, [
+    'push',
+    split.remote,
+    `${name}:refs/heads/${trimmed}`,
+  ]);
+  if (!pushResult.ok) return toResult(pushResult);
+
+  const deleteResult = await git(repo, ['push', split.remote, '--delete', split.branch]);
+  if (!deleteResult.ok) {
+    return {
+      ok: false,
+      message: `Created ${split.remote}/${trimmed}, but deleting ${name} failed: ${
+        deleteResult.stderr || deleteResult.stdout
+      }`,
+    };
+  }
+
+  const nextRemoteBranch = `${split.remote}/${trimmed}`;
+  for (const local of await localBranchesTracking(repo, name)) {
+    await git(repo, ['branch', `--set-upstream-to=${nextRemoteBranch}`, local]);
+  }
+  await git(repo, ['fetch', split.remote, '--prune']);
+  return { ok: true, message: `Renamed ${name} to ${nextRemoteBranch}` };
+}
+
+async function deleteRemoteBranch(repo, name) {
+  const split = splitRemoteBranch(name);
+  if (!split) return { ok: false, message: 'Could not determine the remote branch.' };
+  const result = await git(repo, ['push', split.remote, '--delete', split.branch]);
+  if (!result.ok) return toResult(result);
+  await git(repo, ['fetch', split.remote, '--prune']);
+  return { ok: true, message: `Deleted ${name}` };
+}
+
 function parseRemoteUrl(raw) {
   const value = (raw || '').trim();
   if (!value) return null;
@@ -1347,5 +1446,9 @@ module.exports = {
   pushBranch,
   forcePushBranch,
   renameBranch,
+  pullRemoteBranch,
+  trackRemoteBranch,
+  renameRemoteBranch,
+  deleteRemoteBranch,
   pullRequestUrl,
 };

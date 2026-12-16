@@ -50,6 +50,10 @@ export function BranchContextMenu({
   onCreatePullRequest,
   onOpenWorktreeInNewTab,
   onCopyName,
+  onRemotePull,
+  onRemoteTrack,
+  onRemoteRename,
+  onRemoteDelete,
 }: {
   branch: Branch;
   repoPath: string;
@@ -72,6 +76,10 @@ export function BranchContextMenu({
   onCreatePullRequest: (branch: Branch) => void;
   onOpenWorktreeInNewTab: (path: string) => void;
   onCopyName: (branch: Branch) => void;
+  onRemotePull: (branch: Branch) => void;
+  onRemoteTrack: (branch: Branch) => void;
+  onRemoteRename: (branch: Branch) => void;
+  onRemoteDelete: (branch: Branch) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
 
@@ -116,6 +124,54 @@ export function BranchContextMenu({
     onClose();
     action(path);
   };
+
+  if (branch.remote) {
+    const shortName = branch.name.split('/').pop() || branch.name;
+    return (
+      <div className="branch-context-menu" style={{ left, top, width, maxHeight }} ref={ref}>
+        <MenuItem
+          icon="download"
+          label={`Pull “${shortName}”…`}
+          disabled={busy}
+          onSelect={() => select(onRemotePull)}
+        />
+        <MenuItem
+          icon="branch"
+          label={`Track “${shortName}”…`}
+          disabled={busy}
+          onSelect={() => select(onRemoteTrack)}
+        />
+        <MenuItem
+          icon="plus"
+          label={`Create New Branch from “${shortName}”…`}
+          disabled={busy}
+          onSelect={() => select(onCreateBranch)}
+        />
+        <MenuItem
+          icon="pullRequest"
+          label={`Create New Pull Request from “${shortName}”…`}
+          disabled={busy}
+          onSelect={() => select(onCreatePullRequest)}
+        />
+
+        <div className="branch-context-sep" />
+
+        <MenuItem
+          icon="pencil"
+          label={`Rename “${shortName}”…`}
+          disabled={busy}
+          onSelect={() => select(onRemoteRename)}
+        />
+        <MenuItem
+          icon="trash"
+          label={`Delete “${shortName}”…`}
+          danger
+          disabled={busy}
+          onSelect={() => select(onRemoteDelete)}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="branch-context-menu" style={{ left, top, width, maxHeight }} ref={ref}>

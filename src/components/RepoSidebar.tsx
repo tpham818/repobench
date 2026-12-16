@@ -1,7 +1,44 @@
-import { useState } from 'react';
-import type { Branch, Remote, Stash, Status, Tag, View } from '../types';
+import { useState, type ReactNode } from 'react';
+import type { Branch, Remote, Stash, Status, Tag, View, Worktree } from '../types';
 import { basename } from '../util';
 import { Icon } from './Icon';
+
+type RemoteTreeNode = {
+  name: string;
+  path: string;
+  branch?: Branch;
+  children: Map<string, RemoteTreeNode>;
+};
+
+function buildRemoteTree(branches: Branch[]): RemoteTreeNode {
+  const root: RemoteTreeNode = { name: '', path: '', children: new Map() };
+  for (const branch of branches) {
+    const short = branch.name.split('/').slice(1).join('/');
+    if (!short) continue;
+    const parts = short.split('/');
+    let node = root;
+    parts.forEach((part, index) => {
+      let child = node.children.get(part);
+      if (!child) {
+        child = {
+          name: part,
+          path: parts.slice(0, index + 1).join('/'),
+          children: new Map(),
+        };
+        node.children.set(part, child);
+      }
+      node = child;
+    });
+    node.branch = branch;
+  }
+  return root;
+}
+
+function countTreeBranches(node: RemoteTreeNode): number {
+  let count = node.branch ? 1 : 0;
+  for (const child of node.children.values()) count += countTreeBranches(child);
+  return count;
+}
 
 function SideItem({
   icon,
@@ -33,6 +70,9 @@ export function RepoSidebar({
   stashes,
   tags,
   remotes,
+  worktrees,
+  activePath,
+  openWorktreePaths,
   busy,
   selectedBranch,
   onView,
@@ -45,6 +85,7 @@ export function RepoSidebar({
   onAddRemote,
   onRemoveRemote,
   onSetRemoteUrl,
+  onOpenWorktree,
   onAddRepo,
   onOpenFolder,
 }: {
@@ -55,6 +96,9 @@ export function RepoSidebar({
   stashes: Stash[];
   tags: Tag[];
   remotes: Remote[];
+  worktrees: Worktree[];
+  activePath: string;
+  openWorktreePaths: string[];
   busy: boolean;
   selectedBranch?: string | null;
   onView: (view: View) => void;
@@ -67,11 +111,16 @@ export function RepoSidebar({
   onAddRemote: (name: string, url: string) => void;
   onRemoveRemote: (name: string) => void;
   onSetRemoteUrl: (name: string, url: string) => void;
+  onOpenWorktree: (path: string) => void;
   onAddRepo: () => void;
   onOpenFolder: () => void;
 }) {
   const [tagsOpen, setTagsOpen] = useState(false);
   const [remotesOpen, setRemotesOpen] = useState(true);
+  const [collapsedRemotes, setCollapsedRemotes] = useState<Set<string>>(new Set());
+  const [expandedRemoteFolders, setExpandedRemoteFolders] = useState<Set<string>>(
+    new Set(),
+  );
   const [tagForm, setTagForm] = useState(false);
   const [tagName, setTagName] = useState('');
   const [remoteForm, setRemoteForm] = useState<{
@@ -85,6 +134,25 @@ export function RepoSidebar({
   const pinnedLocals = locals.filter((branch) => pinnedSet.has(branch.name));
   const unpinnedLocals = locals.filter((branch) => !pinnedSet.has(branch.name));
   const currentBranch = status?.branch ?? null;
+  const visibleWorktrees = worktrees.filter((worktree) => !worktree.bare);
+
+  const toggleRemote = (name: string) => {
+    setCollapsedRemotes((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const toggleRemoteFolder = (key: string) => {
+    setExpandedRemoteFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
 
   const renderBranch = (branch: Branch) => {
     const current = branch.name === currentBranch && !branch.remote;
@@ -176,6 +244,67 @@ export function RepoSidebar({
       </div>
     );
   };
+
+  const renderRemoteBranch = (branch: Branch, depth = 0, label?: string) => {
+    const selected = selectedBranch === branch.name;
+    const short = label ?? branch.name.split('/').slice(1).join('/');
+    return (
+      <button
+        key={branch.full}
+        className={`side-branch side-remote-branch ${selected ? 'selected' : ''}`}
+        style={{ paddingLeft: 32 + depth * 14 }}
+        title={`${branch.name} — show history (double-click to check out)`}
+        disabled={busy}
+        onClick={() => onSelectBranch(branch)}
+        onDoubleClick={() => {
+          if (!busy) onCheckoutBranch(branch);
+        }}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          if (busy) return;
+          onBranchMenu(branch, { x: event.clientX, y: event.clientY });
+        }}
+      >
+        <Icon name="branch" size={13} />
+        <span className="side-label">{short}</span>
+      </button>
+    );
+  };
+
+  const renderRemoteNode = (
+    remoteName: string,
+    node: RemoteTreeNode,
+    depth: number,
+  ): ReactNode[] =>
+    [...node.children.values()].map((child) => {
+      const key = `${remoteName}:${child.path}`;
+      const isFolder = child.children.size > 0;
+      const expanded = expandedRemoteFolders.has(key);
+      const rows: ReactNode[] = [];
+      if (isFolder) {
+        rows.push(
+          <button
+            key={`folder:${key}`}
+            className="side-remote-folder"
+            style={{ paddingLeft: 20 + depth * 14 }}
+            title={child.path}
+            onClick={() => toggleRemoteFolder(key)}
+          >
+            <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={11} />
+            <Icon name="folder" size={13} />
+            <span className="side-label">{child.name}</span>
+            <span className="side-count">{countTreeBranches(child)}</span>
+          </button>,
+        );
+      }
+      if (child.branch) {
+        rows.push(renderRemoteBranch(child.branch, isFolder ? depth + 1 : depth, child.name));
+      }
+      if (isFolder && expanded) {
+        rows.push(...renderRemoteNode(remoteName, child, depth + 1));
+      }
+      return rows;
+    });
 
   const createTag = () => {
     if (!tagName.trim()) return;
@@ -367,31 +496,86 @@ export function RepoSidebar({
           )}
 
           {remotesOpen &&
-            remotes.map((remote) => (
-              <div className="side-muted-row" key={remote.name} title={remote.url}>
-                <Icon name="cloud" size={13} />
-                <span className="side-label">{remote.name}</span>
-                <span className="side-row-actions">
-                  <button
-                    className="icon-btn"
-                    title="Edit remote"
-                    onClick={() =>
-                      setRemoteForm({ mode: 'edit', name: remote.name, url: remote.url })
-                    }
-                  >
-                    <Icon name="pencil" size={12} />
-                  </button>
-                  <button
-                    className="icon-btn danger"
-                    title="Remove remote"
-                    onClick={() => onRemoveRemote(remote.name)}
-                  >
-                    <Icon name="trash" size={12} />
-                  </button>
-                </span>
-              </div>
-            ))}
+            remotes.map((remote) => {
+              const expanded = !collapsedRemotes.has(remote.name);
+              const remoteBranches = branches.filter(
+                (branch) => branch.remote && branch.name.startsWith(`${remote.name}/`),
+              );
+              const remoteTree = buildRemoteTree(remoteBranches);
+              return (
+                <div className="side-remote" key={remote.name}>
+                  <div className="side-muted-row remote-row" title={remote.url}>
+                    <button
+                      className="remote-toggle"
+                      title={expanded ? 'Collapse remote' : 'Expand remote'}
+                      onClick={() => toggleRemote(remote.name)}
+                    >
+                      <Icon name={expanded ? 'chevronDown' : 'chevronRight'} size={11} />
+                    </button>
+                    <Icon name="cloud" size={13} />
+                    <span className="side-label">{remote.name}</span>
+                    <span className="side-row-actions">
+                      <button
+                        className="icon-btn"
+                        title="Edit remote"
+                        onClick={() =>
+                          setRemoteForm({ mode: 'edit', name: remote.name, url: remote.url })
+                        }
+                      >
+                        <Icon name="pencil" size={12} />
+                      </button>
+                      <button
+                        className="icon-btn danger"
+                        title="Remove remote"
+                        onClick={() => onRemoveRemote(remote.name)}
+                      >
+                        <Icon name="trash" size={12} />
+                      </button>
+                    </span>
+                  </div>
+                  {expanded && renderRemoteNode(remote.name, remoteTree, 0)}
+                  {expanded && remoteBranches.length === 0 && (
+                    <div className="side-empty">No branches fetched</div>
+                  )}
+                </div>
+              );
+            })}
           {remotesOpen && remotes.length === 0 && <div className="side-empty">No remotes</div>}
+        </div>
+
+        <div className="side-section">
+          <div className="side-heading">
+            <Icon name="worktree" size={12} />
+            <span>Worktrees</span>
+            {visibleWorktrees.length > 0 && (
+              <span className="side-count">{visibleWorktrees.length}</span>
+            )}
+          </div>
+          {visibleWorktrees.map((worktree) => {
+            const folder = basename(worktree.path);
+            const label =
+              worktree.branch || (worktree.detached ? `${folder} (detached)` : folder);
+            const current = worktree.path === activePath;
+            const open = openWorktreePaths.includes(worktree.path);
+            return (
+              <button
+                key={worktree.path}
+                className={`side-worktree ${current ? 'current' : ''}`}
+                title={worktree.path}
+                disabled={current || busy}
+                onClick={() => onOpenWorktree(worktree.path)}
+              >
+                <Icon name="worktree" size={14} />
+                <span className="side-label">{label}</span>
+                {current ? (
+                  <span className="side-pill">Current</span>
+                ) : open ? (
+                  <span className="side-pill">Open</span>
+                ) : null}
+              </button>
+            );
+          })}
+          {visibleWorktrees.length === 0 && <div className="side-empty">No worktrees</div>}
         </div>
       </div>
 

@@ -15,6 +15,7 @@ import type {
   Status,
   Tag,
   View,
+  Worktree,
 } from '../types';
 import { basename, pluralize } from '../util';
 import { BranchContextMenu } from './BranchContextMenu';
@@ -43,6 +44,7 @@ export function RepoShell({
   onSelectBranch,
   onSwitchWorktree,
   onOpenWorktreeInNewTab,
+  openWorktreePaths,
   onAddRepo,
 }: {
   repoPath: string;
@@ -59,6 +61,7 @@ export function RepoShell({
   onSelectBranch: (branchName: string) => void;
   onSwitchWorktree: (path: string) => void;
   onOpenWorktreeInNewTab: (path: string) => void;
+  openWorktreePaths: string[];
   onAddRepo: () => void;
 }) {
   const [status, setStatus] = useState<Status | null>(null);
@@ -69,6 +72,7 @@ export function RepoShell({
   const [stashes, setStashes] = useState<Stash[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [remotes, setRemotes] = useState<Remote[]>([]);
+  const [worktrees, setWorktrees] = useState<Worktree[]>([]);
   const [identity, setIdentity] = useState<Identity>(EMPTY_IDENTITY);
 
   const [tick, setTick] = useState(0);
@@ -115,6 +119,9 @@ export function RepoShell({
   } | null>(null);
   const [renameBranchTarget, setRenameBranchTarget] = useState<Branch | null>(null);
   const [renameBranchName, setRenameBranchName] = useState('');
+  const [renameRemoteTarget, setRenameRemoteTarget] = useState<Branch | null>(null);
+  const [renameRemoteName, setRenameRemoteName] = useState('');
+  const [deleteRemoteTarget, setDeleteRemoteTarget] = useState<Branch | null>(null);
   const [tagTarget, setTagTarget] = useState<{ ref: string; label: string } | null>(null);
   const [tagTargetName, setTagTargetName] = useState('');
 
@@ -128,6 +135,7 @@ export function RepoShell({
         nextStashes,
         nextTags,
         nextRemotes,
+        nextWorktrees,
         nextIdentity,
       ] = await Promise.all([
         api.status(repoPath),
@@ -137,6 +145,7 @@ export function RepoShell({
         api.stashList(repoPath),
         api.tags(repoPath),
         api.remotes(repoPath),
+        api.worktrees(repoPath),
         api.identity(repoPath),
       ]);
       setStatus(nextStatus);
@@ -146,6 +155,7 @@ export function RepoShell({
       setStashes(nextStashes);
       setTags(nextTags);
       setRemotes(nextRemotes);
+      setWorktrees(nextWorktrees);
       setIdentity(nextIdentity);
     } catch (error: any) {
       notify('err', error?.message || String(error));
@@ -644,6 +654,39 @@ export function RepoShell({
   const handleSetRemoteUrl = (name: string, url: string) =>
     run(() => api.setRemoteUrl(repoPath, name, url), `Updated remote ${name}`);
 
+  const handleRemotePull = (branch: Branch) =>
+    run(() => api.pullRemoteBranch(repoPath, branch.name), `Pulled ${branch.name}`);
+
+  const handleRemoteTrack = (branch: Branch) =>
+    run(() => api.trackRemoteBranch(repoPath, branch.name), `Tracked ${branch.name}`);
+
+  const openRenameRemote = (branch: Branch) => {
+    setRenameRemoteTarget(branch);
+    setRenameRemoteName(branch.name.split('/').slice(1).join('/'));
+  };
+
+  const confirmRenameRemote = async () => {
+    if (!renameRemoteTarget || busy) return;
+    const target = renameRemoteTarget;
+    const nextName = renameRemoteName.trim();
+    if (!nextName) return;
+    const result = await run(
+      () => api.renameRemoteBranch(repoPath, target.name, nextName),
+      `Renamed ${target.name}`,
+    );
+    if (result.ok) setRenameRemoteTarget(null);
+  };
+
+  const confirmDeleteRemote = async () => {
+    if (!deleteRemoteTarget || busy) return;
+    const target = deleteRemoteTarget;
+    const result = await run(
+      () => api.deleteRemoteBranch(repoPath, target.name),
+      `Deleted ${target.name}`,
+    );
+    if (result.ok) setDeleteRemoteTarget(null);
+  };
+
   const handleStashApply = (stash: Stash) => {
     setStashApplyTarget(stash);
     setStashRestoreIndex(false);
@@ -820,6 +863,9 @@ export function RepoShell({
           stashes={stashes}
           tags={tags}
           remotes={remotes}
+          worktrees={worktrees}
+          activePath={repoPath}
+          openWorktreePaths={openWorktreePaths}
           busy={busy}
           selectedBranch={view === 'branch' ? branchName ?? null : null}
           onView={onView}
@@ -832,6 +878,7 @@ export function RepoShell({
           onAddRemote={handleAddRemote}
           onRemoveRemote={handleRemoveRemote}
           onSetRemoteUrl={handleSetRemoteUrl}
+          onOpenWorktree={onOpenWorktreeInNewTab}
           onAddRepo={onAddRepo}
           onOpenFolder={() => api.openFolder(repoPath)}
         />
@@ -971,6 +1018,10 @@ export function RepoShell({
           onCreatePullRequest={handleCreatePullRequest}
           onOpenWorktreeInNewTab={onOpenWorktreeInNewTab}
           onCopyName={handleCopyBranchName}
+          onRemotePull={handleRemotePull}
+          onRemoteTrack={handleRemoteTrack}
+          onRemoteRename={openRenameRemote}
+          onRemoteDelete={setDeleteRemoteTarget}
         />
       )}
 
@@ -1281,6 +1332,90 @@ export function RepoShell({
                 onClick={confirmRenameBranch}
               >
                 Rename
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {renameRemoteTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setRenameRemoteTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Rename Remote Branch</div>
+            <p className="modal-copy">
+              Rename <strong>{renameRemoteTarget.name}</strong> on the remote. The new branch is
+              pushed first, then the old branch is deleted.
+            </p>
+            <input
+              className="text-input"
+              autoFocus
+              placeholder="Branch name"
+              value={renameRemoteName}
+              spellCheck={false}
+              onChange={(event) => setRenameRemoteName(event.target.value)}
+              onFocus={(event) => event.currentTarget.select()}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') {
+                  event.preventDefault();
+                  confirmRenameRemote();
+                }
+                if (event.key === 'Escape' && !busy) setRenameRemoteTarget(null);
+              }}
+            />
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setRenameRemoteTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn primary"
+                disabled={busy || !renameRemoteName.trim()}
+                onClick={confirmRenameRemote}
+              >
+                Rename
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {deleteRemoteTarget && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!busy) setDeleteRemoteTarget(null);
+          }}
+          role="presentation"
+        >
+          <div className="modal" onClick={(event) => event.stopPropagation()}>
+            <div className="modal-title">Delete Remote Branch</div>
+            <p className="modal-copy">
+              Delete <strong>{deleteRemoteTarget.name}</strong> from the remote? This cannot be
+              undone.
+            </p>
+            <div className="modal-actions">
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => setDeleteRemoteTarget(null)}
+              >
+                Cancel
+              </button>
+              <button
+                className="btn danger"
+                disabled={busy}
+                onClick={confirmDeleteRemote}
+              >
+                Delete Branch
               </button>
             </div>
           </div>

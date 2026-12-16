@@ -256,7 +256,6 @@ export default function App() {
           home={home}
           onSelect={activateTab}
           onClose={closeTab}
-          onOpenWorktree={openWorktreeInNewTab}
         />
       )}
 
@@ -296,6 +295,7 @@ export default function App() {
           onSelectBranch={(branch) => navigateTab({ view: 'branch', branch })}
           onSwitchWorktree={switchWorktree}
           onOpenWorktreeInNewTab={openWorktreeInNewTab}
+          openWorktreePaths={tabs.map((tab) => tab.repoPath)}
           onAddRepo={handleAddRepo}
         />
       )}

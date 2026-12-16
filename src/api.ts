@@ -111,6 +111,14 @@ export const api = {
     invoke<ActionResult>('repo:forcePushBranch', repo, name),
   renameBranch: (repo: string, name: string, nextName: string) =>
     invoke<ActionResult>('repo:renameBranch', repo, name, nextName),
+  pullRemoteBranch: (repo: string, name: string) =>
+    invoke<ActionResult>('repo:pullRemoteBranch', repo, name),
+  trackRemoteBranch: (repo: string, name: string) =>
+    invoke<ActionResult>('repo:trackRemoteBranch', repo, name),
+  renameRemoteBranch: (repo: string, name: string, nextName: string) =>
+    invoke<ActionResult>('repo:renameRemoteBranch', repo, name, nextName),
+  deleteRemoteBranch: (repo: string, name: string) =>
+    invoke<ActionResult>('repo:deleteRemoteBranch', repo, name),
   createPullRequest: (repo: string, name: string, remote: boolean) =>
     invoke<ActionResult>('repo:createPullRequest', repo, name, remote),
   createBranch: (repo: string, name: string) =>
