@@ -13,8 +13,10 @@ credential helpers, and `gitconfig`.
   Remotes), commit composer at the top of the Working Copy, and a dedicated diff pane
 - **Repositories home** — add a repository by choosing its actual root folder, clone a remote, then
   open it from a flat repository list with a details pane
-- **Working Copy** — one changed-files list with stage checkboxes, status badges, per-file
-  stage/unstage/discard
+- **Working Copy** — one changed-files list with stage checkboxes, status badges, and per-file
+  stage/unstage/discard. Shift-click selects a range, ⌘-click toggles individual files, and ⌘A
+  selects all files. Right-click a selection (or a single file) to stage/unstage, untrack, discard
+  local changes, move to Trash, or stash the selected items.
 - **Diffs** — staged/unstaged toggle, hunk stats, line numbers, add/delete highlighting, syntax
   highlighting, renames and binary files handled
 - **Hunk staging** — Stage Chunk / Unstage Chunk / Discard Chunk directly from the diff
@@ -113,10 +115,11 @@ npm run dist
 | Shortcut | Action |
 | --- | --- |
 | `⌘1` / `⌘2` / `⌘3` | Working Copy / History / Stashes |
-| `Space` | Stage or unstage the selected file |
+| `⌘A` | Select all changed files in the Working Copy |
+| `Space` | Stage or unstage the selected file(s) |
 | `⌘⇧E` | Stage all changes |
 | `⌘⇧⌥E` | Unstage all changes |
-| `⌘⇧⌫` | Discard the selected file |
+| `⌘⇧⌫` | Discard the selected file(s) |
 | `⌘⇧F` / `⌘⇧P` / `⌘⇧U` | Fetch / Pull / Push |
 | `⌘F` | Focus commit search (History and branch views) |
 | `⌘↵` | Commit from the composer |

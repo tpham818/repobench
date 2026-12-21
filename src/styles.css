@@ -1291,6 +1291,7 @@ code,
   font-size: 12.5px;
   cursor: pointer;
   outline: none;
+  user-select: none;
 }
 .file-row:hover {
   background: var(--row-hover);

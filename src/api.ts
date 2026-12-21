@@ -52,8 +52,13 @@ export const api = {
   stageAll: (repo: string) => invoke<ActionResult>('repo:stageAll', repo),
   unstage: (repo: string, paths: string[]) => invoke<ActionResult>('repo:unstage', repo, paths),
   unstageAll: (repo: string) => invoke<ActionResult>('repo:unstageAll', repo),
+  untrack: (repo: string, paths: string[]) => invoke<ActionResult>('repo:untrack', repo, paths),
   discard: (repo: string, entries: Pick<FileStatus, 'path' | 'untracked' | 'index'>[]) =>
     invoke<ActionResult>('repo:discard', repo, entries),
+  trash: (
+    repo: string,
+    entries: Pick<FileStatus, 'path' | 'untracked' | 'index'>[],
+  ) => invoke<ActionResult>('repo:trash', repo, entries),
   applyHunk: (repo: string, patch: string, mode: HunkMode) =>
     invoke<ActionResult>('repo:applyHunk', repo, patch, mode),
   commit: (repo: string, message: string, amend: boolean, signOff = false) =>
@@ -69,8 +74,12 @@ export const api = {
   forcePush: (repo: string) => invoke<ActionResult>('repo:forcePush', repo),
 
   stashList: (repo: string) => invoke<Stash[]>('repo:stashList', repo),
-  stashSave: (repo: string, message: string, includeUntracked = true) =>
-    invoke<ActionResult>('repo:stashSave', repo, message, includeUntracked),
+  stashSave: (
+    repo: string,
+    message: string,
+    includeUntracked = true,
+    entries?: Pick<FileStatus, 'path' | 'origPath' | 'untracked' | 'index' | 'type'>[],
+  ) => invoke<ActionResult>('repo:stashSave', repo, message, includeUntracked, entries),
   stashPop: (repo: string, ref: string) => invoke<ActionResult>('repo:stashPop', repo, ref),
   stashApply: (
     repo: string,

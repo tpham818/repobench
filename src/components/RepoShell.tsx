@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type {
   ActionResult,
@@ -10,16 +10,16 @@ import type {
   Identity,
   Notify,
   Remote,
-  SelectedFile,
   Stash,
   Status,
   Tag,
   View,
   Worktree,
 } from '../types';
-import { basename, pluralize } from '../util';
+import { basename, fileKey, pluralize } from '../util';
 import { BranchContextMenu } from './BranchContextMenu';
 import { BranchMenu } from './BranchMenu';
+import { FileContextMenu } from './FileContextMenu';
 import { HistoryView } from './HistoryView';
 import { RepoSidebar } from './RepoSidebar';
 import { StashesView } from './StashesView';
@@ -28,6 +28,20 @@ import { WorkingCopy } from './WorkingCopy';
 import { WorkingDiff } from './WorkingDiff';
 
 const EMPTY_IDENTITY: Identity = { name: '', email: '' };
+
+type FileSelection = {
+  keys: string[];
+  anchorKey: string | null;
+  activeKey: string | null;
+  initialized: boolean;
+};
+
+const EMPTY_FILE_SELECTION: FileSelection = {
+  keys: [],
+  anchorKey: null,
+  activeKey: null,
+  initialized: false,
+};
 
 export function RepoShell({
   repoPath,
@@ -79,7 +93,12 @@ export function RepoShell({
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
 
-  const [selectedFile, setSelectedFile] = useState<SelectedFile | null>(null);
+  const [selection, setSelection] = useState<FileSelection>(EMPTY_FILE_SELECTION);
+  const [fileMenu, setFileMenu] = useState<{
+    x: number;
+    y: number;
+    keys: string[];
+  } | null>(null);
   const [selectedCommit, setSelectedCommit] = useState<string | null>(null);
   const [selectedStash, setSelectedStash] = useState<string | null>(null);
 
@@ -106,6 +125,7 @@ export function RepoShell({
   const [deleteRemoteBranch, setDeleteRemoteBranch] = useState(false);
   const [forceDeleteBranch, setForceDeleteBranch] = useState(false);
   const [stashPromptOpen, setStashPromptOpen] = useState(false);
+  const [stashTargets, setStashTargets] = useState<FileStatus[] | null>(null);
   const [stashMessage, setStashMessage] = useState('');
   const [stashIncludeUntracked, setStashIncludeUntracked] = useState(true);
   const [stashApplyTarget, setStashApplyTarget] = useState<Stash | null>(null);
@@ -124,6 +144,35 @@ export function RepoShell({
   const [deleteRemoteTarget, setDeleteRemoteTarget] = useState<Branch | null>(null);
   const [tagTarget, setTagTarget] = useState<{ ref: string; label: string } | null>(null);
   const [tagTargetName, setTagTargetName] = useState('');
+
+  const sortedFiles = useMemo(
+    () =>
+      [...(status?.files ?? [])].sort(
+        (a, b) => a.path.localeCompare(b.path) || Number(a.untracked) - Number(b.untracked),
+      ),
+    [status],
+  );
+  const fileByKey = useMemo(
+    () => new Map(sortedFiles.map((file) => [fileKey(file), file])),
+    [sortedFiles],
+  );
+  const selectedFiles = useMemo(
+    () =>
+      selection.keys
+        .map((key) => fileByKey.get(key))
+        .filter((file): file is FileStatus => Boolean(file)),
+    [selection.keys, fileByKey],
+  );
+  const activeFile =
+    selectedFiles.find((file) => fileKey(file) === selection.activeKey) ??
+    selectedFiles[0] ??
+    null;
+  const selectedKeySet = useMemo(() => new Set(selection.keys), [selection.keys]);
+  const fileMenuFiles = useMemo(() => {
+    if (!fileMenu) return [];
+    const keys = new Set(fileMenu.keys);
+    return sortedFiles.filter((file) => keys.has(fileKey(file)));
+  }, [fileMenu, sortedFiles]);
 
   const refresh = useCallback(async () => {
     try {
@@ -207,10 +256,42 @@ export function RepoShell({
 
   useEffect(() => {
     if (!status) return;
-    if (selectedFile && status.files.some((file) => file.path === selectedFile.path)) return;
-    const first = status.files[0];
-    setSelectedFile(first ? { path: first.path, untracked: first.untracked } : null);
-  }, [status]);
+    setSelection((prev) => {
+      const available = new Map(sortedFiles.map((file) => [fileKey(file), file]));
+      const hadKeys = prev.keys.length > 0;
+      let keys = prev.keys.filter((key) => available.has(key));
+      let anchorKey =
+        prev.anchorKey && available.has(prev.anchorKey) ? prev.anchorKey : null;
+      let activeKey = prev.activeKey && available.has(prev.activeKey) ? prev.activeKey : null;
+
+      if (keys.length === 0 && sortedFiles.length > 0 && (hadKeys || !prev.initialized)) {
+        const firstKey = fileKey(sortedFiles[0]);
+        keys = [firstKey];
+        anchorKey = firstKey;
+        activeKey = firstKey;
+      } else if (keys.length > 0) {
+        if (!activeKey) activeKey = keys[0];
+        if (!anchorKey) anchorKey = activeKey;
+      }
+
+      const unchanged =
+        keys.length === prev.keys.length &&
+        keys.every((key, index) => key === prev.keys[index]) &&
+        anchorKey === prev.anchorKey &&
+        activeKey === prev.activeKey;
+      if (unchanged) return prev;
+      return {
+        keys,
+        anchorKey,
+        activeKey,
+        initialized: prev.initialized || keys.length > 0,
+      };
+    });
+  }, [status, sortedFiles]);
+
+  useEffect(() => {
+    if (view !== 'working') setFileMenu(null);
+  }, [view]);
 
   useEffect(() => {
     if (view !== 'branch' || !branchName) {
@@ -251,15 +332,18 @@ export function RepoShell({
     setSelectedStash(stashes[0].ref);
   }, [stashes, selectedStash]);
 
+  const activePath = activeFile?.path ?? null;
+  const activeUntracked = activeFile?.untracked ?? false;
+
   useEffect(() => {
-    if (view !== 'working' || !selectedFile) {
+    if (view !== 'working' || !activePath) {
       setWorkingParts([]);
       return;
     }
     let cancelled = false;
     setWorkingLoading(true);
     api
-      .fileDiff(repoPath, selectedFile.path, selectedFile.untracked)
+      .fileDiff(repoPath, activePath, activeUntracked)
       .then((result) => {
         if (!cancelled) setWorkingParts(result.parts);
       })
@@ -272,7 +356,7 @@ export function RepoShell({
     return () => {
       cancelled = true;
     };
-  }, [view, selectedFile, repoPath, tick, notify, status]);
+  }, [view, activePath, activeUntracked, repoPath, tick, notify, status]);
 
   useEffect(() => {
     const active = view === 'branch' ? branchCommits : commits;
@@ -359,6 +443,75 @@ export function RepoShell({
 
   const commitMessage = [subject.trim(), body.trim()].filter(Boolean).join('\n\n');
 
+  const handleSelectFile = useCallback(
+    (
+      file: FileStatus,
+      modifiers: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean },
+    ) => {
+      const key = fileKey(file);
+
+      if (modifiers.shiftKey) {
+        setSelection((prev) => {
+          const anchorKey = prev.anchorKey ?? prev.activeKey ?? key;
+          const anchorIndex = sortedFiles.findIndex((item) => fileKey(item) === anchorKey);
+          const index = sortedFiles.findIndex((item) => fileKey(item) === key);
+          if (anchorIndex === -1 || index === -1) {
+            return { keys: [key], anchorKey: key, activeKey: key, initialized: true };
+          }
+          const start = Math.min(anchorIndex, index);
+          const end = Math.max(anchorIndex, index);
+          const keys = sortedFiles.slice(start, end + 1).map(fileKey);
+          return { keys, anchorKey, activeKey: key, initialized: true };
+        });
+        return;
+      }
+
+      if (modifiers.metaKey || modifiers.ctrlKey) {
+        setSelection((prev) => {
+          const exists = prev.keys.includes(key);
+          const remaining = exists
+            ? prev.keys.filter((item) => item !== key)
+            : [...prev.keys, key];
+          const remainingSet = new Set(remaining);
+          const keys = sortedFiles
+            .map(fileKey)
+            .filter((item) => remainingSet.has(item));
+          let activeKey = prev.activeKey;
+          if (exists && prev.activeKey === key) {
+            activeKey = keys[keys.length - 1] ?? null;
+          } else if (!exists) {
+            activeKey = key;
+          }
+          return { keys, anchorKey: key, activeKey, initialized: true };
+        });
+        return;
+      }
+
+      setSelection({ keys: [key], anchorKey: key, activeKey: key, initialized: true });
+    },
+    [sortedFiles],
+  );
+
+  const handleFileContextMenu = useCallback(
+    (file: FileStatus, anchor: { x: number; y: number }) => {
+      const key = fileKey(file);
+      const keys = selection.keys.includes(key) ? selection.keys : [key];
+      setSelection((prev) => {
+        if (prev.keys.includes(key)) {
+          return {
+            ...prev,
+            activeKey: key,
+            anchorKey: prev.anchorKey ?? key,
+            initialized: true,
+          };
+        }
+        return { keys: [key], anchorKey: key, activeKey: key, initialized: true };
+      });
+      setFileMenu({ x: anchor.x, y: anchor.y, keys });
+    },
+    [selection.keys],
+  );
+
   const handleCommit = async () => {
     const result = await run(
       () => api.commit(repoPath, commitMessage, amend, signOff),
@@ -375,6 +528,61 @@ export function RepoShell({
   const handleToggleStage = (file: FileStatus) => {
     const staged = !file.untracked && file.type !== 'unmerged' && file.index !== '.';
     run(() => (staged ? api.unstage(repoPath, [file.path]) : api.stage(repoPath, [file.path])));
+  };
+
+  const handleStageFiles = (files: FileStatus[]) => {
+    const paths = [...new Set(files.map((file) => file.path))];
+    if (paths.length === 0) return;
+    run(
+      () => api.stage(repoPath, paths),
+      paths.length === 1 ? 'Staged 1 item' : `Staged ${paths.length} items`,
+    );
+  };
+
+  const handleUnstageFiles = (files: FileStatus[]) => {
+    const paths = [
+      ...new Set(
+        files
+          .filter(
+            (file) =>
+              !file.untracked && file.type !== 'unmerged' && file.index !== '.',
+          )
+          .map((file) => file.path),
+      ),
+    ];
+    if (paths.length === 0) return;
+    run(
+      () => api.unstage(repoPath, paths),
+      paths.length === 1 ? 'Unstaged 1 item' : `Unstaged ${paths.length} items`,
+    );
+  };
+
+  const handleUntrackFiles = (files: FileStatus[]) => {
+    const paths = [
+      ...new Set(files.filter((file) => !file.untracked).map((file) => file.path)),
+    ];
+    if (paths.length === 0) return;
+    run(
+      () => api.untrack(repoPath, paths),
+      paths.length === 1 ? 'Untracked 1 item' : `Untracked ${paths.length} items`,
+    );
+  };
+
+  const handleTrashFiles = (files: FileStatus[]) => {
+    if (files.length === 0) return;
+    const pathCount = new Set(files.map((file) => file.path)).size;
+    run(
+      () =>
+        api.trash(
+          repoPath,
+          files.map((file) => ({
+            path: file.path,
+            untracked: file.untracked,
+            index: file.index,
+          })),
+        ),
+      pathCount === 1 ? 'Moved 1 item to Trash' : `Moved ${pathCount} items to Trash`,
+    );
   };
 
   const handleDiscard = (files: FileStatus[]) => {
@@ -410,25 +618,45 @@ export function RepoShell({
     );
   };
 
-  const openStashPrompt = () => {
-    if ((status?.files.length ?? 0) === 0) {
+  const openStashPromptFor = (files: FileStatus[] | null) => {
+    if ((files ?? status?.files ?? []).length === 0) {
       notify('err', 'No local changes to stash.');
       return;
     }
+    setStashTargets(files);
     const branchLabel = status?.detached ? 'detached HEAD' : status?.branch || 'current branch';
     setStashMessage(`WIP on ${branchLabel}`);
     setStashPromptOpen(true);
   };
 
+  const openStashPrompt = () => openStashPromptFor(null);
+  const handleStashFiles = (files: FileStatus[]) => openStashPromptFor(files);
+
   const confirmStashSave = async () => {
     if (!stashMessage.trim() || busy) return;
+    const targets = stashTargets;
     const result = await run(
-      () => api.stashSave(repoPath, stashMessage.trim(), stashIncludeUntracked),
+      () =>
+        api.stashSave(
+          repoPath,
+          stashMessage.trim(),
+          stashIncludeUntracked,
+          targets
+            ? targets.map((file) => ({
+                path: file.path,
+                origPath: file.origPath,
+                untracked: file.untracked,
+                index: file.index,
+                type: file.type,
+              }))
+            : undefined,
+        ),
       'Changes stashed',
     );
     if (result.ok) {
       setStashPromptOpen(false);
       setStashMessage('');
+      setStashTargets(null);
     }
   };
 
@@ -766,6 +994,22 @@ export function RepoShell({
           onView('stashes');
           return;
         }
+        if (event.key.toLowerCase() === 'a' && view === 'working') {
+          if (sortedFiles.length === 0) return;
+          event.preventDefault();
+          setSelection((prev) => {
+            const keys = sortedFiles.map(fileKey);
+            const activeKey =
+              prev.activeKey && keys.includes(prev.activeKey) ? prev.activeKey : keys[0];
+            return {
+              keys,
+              anchorKey: keys[0] ?? null,
+              activeKey: activeKey ?? null,
+              initialized: true,
+            };
+          });
+          return;
+        }
       }
 
       if (meta && event.shiftKey && !event.altKey) {
@@ -790,10 +1034,9 @@ export function RepoShell({
           run(() => api.stageAll(repoPath), 'Staged all changes');
           return;
         }
-        if (event.key === 'Backspace' && view === 'working' && selectedFile) {
+        if (event.key === 'Backspace' && view === 'working' && selectedFiles.length > 0) {
           event.preventDefault();
-          const file = status?.files.find((item) => item.path === selectedFile.path);
-          if (file) handleDiscard([file]);
+          handleDiscard(selectedFiles);
           return;
         }
       }
@@ -804,20 +1047,27 @@ export function RepoShell({
         return;
       }
 
-      if (event.code === 'Space' && view === 'working' && selectedFile) {
+      if (event.code === 'Space' && view === 'working' && selectedFiles.length > 0) {
         const interactive = element?.closest(
           'button, a, input, textarea, select, [contenteditable="true"]',
         );
         if (interactive) return;
         event.preventDefault();
-        const file = status?.files.find((item) => item.path === selectedFile.path);
-        if (file) handleToggleStage(file);
+        const allFullyStaged = selectedFiles.every(
+          (file) =>
+            !file.untracked &&
+            file.type !== 'unmerged' &&
+            file.index !== '.' &&
+            file.workdir === '.',
+        );
+        if (allFullyStaged) handleUnstageFiles(selectedFiles);
+        else handleStageFiles(selectedFiles);
       }
     };
 
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [view, selectedFile, status, repoPath, run, onView, handlePush]);
+  }, [view, selectedFiles, sortedFiles, status, repoPath, run, onView, handlePush]);
 
   const branch = status?.detached ? 'detached HEAD' : status?.branch || '…';
   const branchInfo = branchName ? branches.find((item) => item.name === branchName) : null;
@@ -893,12 +1143,13 @@ export function RepoShell({
             <WorkingCopy
               status={status}
               identity={identity}
-              selectedFile={selectedFile}
+              selectedKeys={selectedKeySet}
               subject={subject}
               body={body}
               amend={amend}
               busy={busy}
-              onSelectFile={setSelectedFile}
+              onSelectFile={handleSelectFile}
+              onFileContextMenu={handleFileContextMenu}
               onSubject={setSubject}
               onBody={setBody}
               onAmend={handleAmendToggle}
@@ -913,8 +1164,8 @@ export function RepoShell({
             />
             <WorkingDiff
               parts={workingParts}
-              filePath={selectedFile?.path ?? null}
-              untracked={selectedFile?.untracked ?? false}
+              filePath={activePath}
+              untracked={activeUntracked}
               loading={workingLoading}
               busy={busy}
               onHunkAction={handleHunk}
@@ -978,6 +1229,21 @@ export function RepoShell({
         )}
       </div>
 
+      {view === 'working' && fileMenu && fileMenuFiles.length > 0 && (
+        <FileContextMenu
+          files={fileMenuFiles}
+          anchor={{ x: fileMenu.x, y: fileMenu.y }}
+          busy={busy}
+          onClose={() => setFileMenu(null)}
+          onStage={handleStageFiles}
+          onUnstage={handleUnstageFiles}
+          onUntrack={handleUntrackFiles}
+          onTrash={handleTrashFiles}
+          onDiscard={handleDiscard}
+          onStash={handleStashFiles}
+        />
+      )}
+
       {branchAnchor && (
         <BranchMenu
           branches={branches}
@@ -1034,10 +1300,20 @@ export function RepoShell({
           role="presentation"
         >
           <div className="modal" onClick={(event) => event.stopPropagation()}>
-            <div className="modal-title">Save Stash</div>
+            <div className="modal-title">
+              {stashTargets
+                ? stashTargets.length === 1
+                  ? 'Stash Selected File'
+                  : `Stash ${stashTargets.length} Selected Files`
+                : 'Save Stash'}
+            </div>
             <p className="modal-copy">
-              Give the stash a name. All current changes will be saved and the working tree will be
-              left clean.
+              {stashTargets
+                ? `Give the stash a name. Changes in the ${pluralize(
+                    stashTargets.length,
+                    'selected file',
+                  )} will be saved and cleaned up; other local changes are left untouched.`
+                : 'Give the stash a name. All current changes will be saved and the working tree will be left clean.'}
             </p>
             <input
               className="text-input"

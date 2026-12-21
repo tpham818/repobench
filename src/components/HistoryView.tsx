@@ -180,10 +180,18 @@ export function HistoryView({
     () => commits.filter((commit) => selection.has(commit.hash)),
     [commits, selection],
   );
+  const selectedOnHead = selectedCommits.every((commit) => commit.onHeadBranch !== false);
+  // In All Branches/History, commits from other branches can sit between
+  // consecutive commits on the current branch. A range is contiguous if the
+  // selected commits are consecutive in the current branch's own history.
+  const rangeSource = selectedOnHead
+    ? commits.filter((commit) => commit.onHeadBranch !== false)
+    : commits;
   const selectedIndices = selectedCommits
-    .map((commit) => commits.findIndex((item) => item.hash === commit.hash))
+    .map((commit) => rangeSource.findIndex((item) => item.hash === commit.hash))
     .filter((index) => index >= 0);
   const contiguous =
+    selectedIndices.length === selectedCommits.length &&
     selectedIndices.length > 1 &&
     selectedIndices.every((value, index, array) => index === 0 || value === array[index - 1] + 1);
   const selectedCount = selectedCommits.length;
@@ -208,12 +216,7 @@ export function HistoryView({
   }, [commits]);
 
   const canRangeSquash =
-    canRewrite &&
-    !dirty &&
-    !busy &&
-    selectedCount > 1 &&
-    contiguous &&
-    selectedCommits.every((commit) => commit.onHeadBranch !== false);
+    canRewrite && !busy && selectedCount > 1 && contiguous && selectedOnHead;
   const canRevert = canRewrite && !dirty && !busy;
 
   // Reset the selection when switching branch/history context.
@@ -306,15 +309,18 @@ export function HistoryView({
     }
 
     if (event.metaKey || event.ctrlKey) {
-      setSelection((prev) => {
-        const next = new Set(prev);
-        if (next.has(commit.hash)) next.delete(commit.hash);
-        else next.add(commit.hash);
-        if (next.size === 0) next.add(commit.hash);
-        return next;
-      });
+      const next = new Set(selection);
+      if (next.has(commit.hash)) next.delete(commit.hash);
+      else next.add(commit.hash);
+      if (next.size === 0) next.add(commit.hash);
+      setSelection(next);
       setAnchor(commit.hash);
-      onSelect(commit.hash);
+      if (next.has(commit.hash)) {
+        onSelect(commit.hash);
+      } else if (selectedCommit === commit.hash) {
+        const fallback = commits.find((item) => next.has(item.hash));
+        if (fallback) onSelect(fallback.hash);
+      }
       return;
     }
 
@@ -594,7 +600,11 @@ export function HistoryView({
               {!contiguous && (
                 <p className="warn">Select a contiguous range to squash.</p>
               )}
-              {dirty && <p className="muted small">Commit or stash changes first.</p>}
+              {dirty && (
+                <p className="muted small">
+                  Squashing keeps local changes; commit or stash them before reverting.
+                </p>
+              )}
             </div>
           </>
         ) : !selected ? (
@@ -780,14 +790,13 @@ export function HistoryView({
               value={squashMessage}
               onChange={(event) => setSquashMessage(event.target.value)}
             />
-            {dirty && <p className="warn small">Commit or stash changes first.</p>}
             <div className="modal-actions">
               <button className="btn" onClick={() => setSquashRequest(null)}>
                 Cancel
               </button>
               <button
                 className="btn primary"
-                disabled={busy || dirty || !squashMessage.trim()}
+                disabled={busy || !squashMessage.trim()}
                 onClick={confirmSquash}
               >
                 Squash

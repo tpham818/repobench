@@ -509,7 +509,16 @@ async function stageAll(repo) {
 async function unstage(repo, paths) {
   let r = await git(repo, ['restore', '--staged', '--', ...paths]);
   if (!r.ok) r = await git(repo, ['reset', 'HEAD', '--', ...paths]);
+  if (!r.ok) r = await git(repo, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...paths]);
   return toResult(r);
+}
+
+async function untrack(repo, paths) {
+  const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+  if (list.length === 0) return { ok: false, message: 'No files selected.' };
+  return toResult(
+    await git(repo, ['rm', '--cached', '-r', '-f', '--ignore-unmatch', '--', ...list]),
+  );
 }
 
 async function unstageAll(repo) {
@@ -549,6 +558,61 @@ async function discard(repo, entries) {
     if (!r.ok) {
       ok = false;
       messages.push(r.stderr);
+    }
+  }
+
+  return { ok, message: messages.join('\n').trim() };
+}
+
+/**
+ * Move selected working-copy files to the operating system's trash. Files that
+ * were only staged as new are removed from the index first so they don't linger
+ * as staged additions.
+ */
+async function trash(repo, entries, trashItem) {
+  const list = Array.isArray(entries) ? entries : [entries];
+  const byPath = new Map();
+  for (const entry of list) {
+    if (!entry || typeof entry.path !== 'string' || !entry.path) continue;
+    const previous = byPath.get(entry.path);
+    if (!previous || entry.index === 'A') byPath.set(entry.path, entry);
+  }
+  if (byPath.size === 0) return { ok: false, message: 'No files selected.' };
+
+  const root = path.resolve(repo);
+  let ok = true;
+  const messages = [];
+
+  for (const [relative, entry] of byPath) {
+    const full = path.resolve(repo, relative);
+    if (full === root || !full.startsWith(root + path.sep)) {
+      ok = false;
+      messages.push(`Refusing to trash path outside repository: ${relative}`);
+      continue;
+    }
+
+    if (!entry.untracked && entry.index === 'A') {
+      const unstaged = await unstage(repo, [relative]);
+      if (!unstaged.ok) {
+        ok = false;
+        messages.push(unstaged.message || `Could not unstage ${relative}`);
+        continue;
+      }
+    }
+
+    try {
+      fs.lstatSync(full);
+    } catch {
+      ok = false;
+      messages.push(`File not found: ${relative}`);
+      continue;
+    }
+
+    try {
+      await trashItem(full);
+    } catch (error) {
+      ok = false;
+      messages.push(String(error?.message || error));
     }
   }
 
@@ -670,11 +734,244 @@ async function getIdentity(repo) {
   };
 }
 
-async function stashSave(repo, message, includeUntracked = true) {
+async function stashSave(repo, message, includeUntracked = true, entries = null) {
+  if (Array.isArray(entries) && entries.length > 0) {
+    return stashSelected(repo, message, includeUntracked !== false, entries);
+  }
   const args = ['stash', 'push'];
   if (includeUntracked) args.push('--include-untracked');
   if (message && message.trim()) args.push('-m', message.trim());
   return toResult(await git(repo, args));
+}
+
+/**
+ * Stash only the selected paths, leaving every other staged/unstaged change
+ * untouched. `git stash push -- <pathspec>` still captures unrelated staged
+ * changes and can include other paths in the stash object, so build a partial
+ * stash commit with a temporary index instead.
+ */
+async function stashSelected(repo, message, includeUntracked, entries) {
+  const headResult = await git(repo, ['rev-parse', '--verify', 'HEAD']);
+  if (!headResult.ok) {
+    return { ok: false, message: 'Cannot stash changes before the first commit.' };
+  }
+  const head = headResult.stdout.trim();
+
+  const selected = entries.filter(
+    (entry) => entry && entry.path && (!entry.untracked || includeUntracked),
+  );
+  if (selected.length === 0) return { ok: false, message: 'No changes to stash.' };
+  if (selected.some((entry) => entry.type === 'unmerged')) {
+    return { ok: false, message: 'Resolve merge conflicts before stashing selected files.' };
+  }
+
+  const trackedPaths = [];
+  const untrackedPaths = [];
+  const seenTracked = new Set();
+  const seenUntracked = new Set();
+  for (const entry of selected) {
+    if (entry.untracked) {
+      if (!seenUntracked.has(entry.path)) {
+        seenUntracked.add(entry.path);
+        untrackedPaths.push(entry.path);
+      }
+      continue;
+    }
+    for (const relative of [entry.path, entry.origPath]) {
+      if (relative && !seenTracked.has(relative)) {
+        seenTracked.add(relative);
+        trackedPaths.push(relative);
+      }
+    }
+  }
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'repobench-stash-'));
+  const workIndex = path.join(tempDir, 'work.index');
+  const stagedIndex = path.join(tempDir, 'staged.index');
+  const untrackedIndex = path.join(tempDir, 'untracked.index');
+
+  try {
+    // Worktree tree for tracked selected paths.
+    let r = await git(repo, ['read-tree', head], { env: { GIT_INDEX_FILE: workIndex } });
+    if (!r.ok) return toResult(r);
+    if (trackedPaths.length > 0) {
+      r = await git(repo, ['add', '-A', '--', ...trackedPaths], {
+        env: { GIT_INDEX_FILE: workIndex },
+      });
+      if (!r.ok) return toResult(r);
+    }
+    const workTreeResult = await git(repo, ['write-tree'], {
+      env: { GIT_INDEX_FILE: workIndex },
+    });
+    if (!workTreeResult.ok) return toResult(workTreeResult);
+    const workTree = workTreeResult.stdout.trim();
+
+    // Index tree for tracked selected paths, copied from the real index.
+    r = await git(repo, ['read-tree', head], { env: { GIT_INDEX_FILE: stagedIndex } });
+    if (!r.ok) return toResult(r);
+
+    if (trackedPaths.length > 0) {
+      const ls = await git(repo, ['ls-files', '-s', '-z', '--', ...trackedPaths]);
+      if (!ls.ok) return toResult(ls);
+      const indexEntries = new Map();
+      for (const record of ls.stdout.split('\0')) {
+        if (!record) continue;
+        const tab = record.indexOf('\t');
+        if (tab === -1) continue;
+        const [mode, sha, stage] = record.slice(0, tab).split(' ');
+        const relative = record.slice(tab + 1);
+        if (!indexEntries.has(relative)) indexEntries.set(relative, []);
+        indexEntries.get(relative).push({ mode, sha, stage });
+      }
+
+      for (const relative of trackedPaths) {
+        const list = indexEntries.get(relative) || [];
+        if (list.some((item) => item.stage !== '0')) {
+          return { ok: false, message: 'Resolve merge conflicts before stashing selected files.' };
+        }
+        const entry = list[0];
+        const args = entry
+          ? ['update-index', '--add', '--cacheinfo', entry.mode, entry.sha, relative]
+          : ['update-index', '--force-remove', '--', relative];
+        const updated = await git(repo, args, { env: { GIT_INDEX_FILE: stagedIndex } });
+        if (!updated.ok) return toResult(updated);
+      }
+    }
+
+    const stagedTreeResult = await git(repo, ['write-tree'], {
+      env: { GIT_INDEX_FILE: stagedIndex },
+    });
+    if (!stagedTreeResult.ok) return toResult(stagedTreeResult);
+    const stagedTree = stagedTreeResult.stdout.trim();
+
+    // Untracked selected files live in a third parent, like git stash does.
+    let untrackedTree = '';
+    if (untrackedPaths.length > 0) {
+      r = await git(repo, ['read-tree', '--empty'], {
+        env: { GIT_INDEX_FILE: untrackedIndex },
+      });
+      if (!r.ok) return toResult(r);
+      r = await git(repo, ['add', '-f', '--', ...untrackedPaths], {
+        env: { GIT_INDEX_FILE: untrackedIndex },
+      });
+      if (!r.ok) return toResult(r);
+      const untrackedTreeResult = await git(repo, ['write-tree'], {
+        env: { GIT_INDEX_FILE: untrackedIndex },
+      });
+      if (!untrackedTreeResult.ok) return toResult(untrackedTreeResult);
+      untrackedTree = untrackedTreeResult.stdout.trim();
+    }
+
+    const headTreeResult = await git(repo, ['rev-parse', `${head}^{tree}`]);
+    if (!headTreeResult.ok) return toResult(headTreeResult);
+    const headTree = headTreeResult.stdout.trim();
+    if (workTree === headTree && stagedTree === headTree && untrackedPaths.length === 0) {
+      return { ok: false, message: 'No changes to stash.' };
+    }
+
+    const branch = await currentBranch(repo);
+    const label = branch && branch !== 'HEAD' ? branch : head.slice(0, 7);
+    const cleanMessage = ((message || '').trim() || `WIP on ${label}`).replace(/\r?\n/g, ' ');
+
+    const indexCommitResult = await git(repo, [
+      'commit-tree',
+      stagedTree,
+      '-p',
+      head,
+      '-m',
+      `index on ${label}: ${cleanMessage}`,
+    ]);
+    if (!indexCommitResult.ok) return toResult(indexCommitResult);
+    const indexCommit = indexCommitResult.stdout.trim();
+
+    let untrackedCommit = '';
+    if (untrackedTree) {
+      const untrackedCommitResult = await git(repo, [
+        'commit-tree',
+        untrackedTree,
+        '-m',
+        `untracked files on ${label}: ${cleanMessage}`,
+      ]);
+      if (!untrackedCommitResult.ok) return toResult(untrackedCommitResult);
+      untrackedCommit = untrackedCommitResult.stdout.trim();
+    }
+
+    const commitArgs = ['commit-tree', workTree, '-p', head, '-p', indexCommit];
+    if (untrackedCommit) commitArgs.push('-p', untrackedCommit);
+    commitArgs.push('-m', `On ${label}: ${cleanMessage}`);
+    const stashCommitResult = await git(repo, commitArgs);
+    if (!stashCommitResult.ok) return toResult(stashCommitResult);
+    const stashCommit = stashCommitResult.stdout.trim();
+
+    const stored = await git(repo, [
+      'stash',
+      'store',
+      '-m',
+      `On ${label}: ${cleanMessage}`,
+      stashCommit,
+    ]);
+    if (!stored.ok) return toResult(stored);
+
+    // Reset only the stashed paths in the real index and working tree.
+    const inHead = new Set();
+    if (trackedPaths.length > 0) {
+      const headPathsResult = await git(repo, [
+        'ls-tree',
+        '-r',
+        '-z',
+        '--name-only',
+        head,
+        '--',
+        ...trackedPaths,
+      ]);
+      if (headPathsResult.ok) {
+        for (const relative of headPathsResult.stdout.split('\0')) {
+          if (relative) inHead.add(relative);
+        }
+      }
+    }
+
+    let ok = true;
+    const messages = [];
+    for (const relative of trackedPaths) {
+      if (inHead.has(relative)) {
+        const restored = await git(repo, [
+          'restore',
+          '--source=HEAD',
+          '--staged',
+          '--worktree',
+          '--',
+          relative,
+        ]);
+        if (!restored.ok) {
+          ok = false;
+          messages.push(restored.stderr || `Could not restore ${relative}`);
+        }
+      } else {
+        await git(repo, ['rm', '--cached', '-f', '--ignore-unmatch', '--', relative]);
+        const cleaned = await git(repo, ['clean', '-f', '-d', '--', relative]);
+        if (!cleaned.ok) {
+          ok = false;
+          messages.push(cleaned.stderr || `Could not remove ${relative}`);
+        }
+      }
+    }
+    for (const relative of untrackedPaths) {
+      const cleaned = await git(repo, ['clean', '-f', '-d', '--', relative]);
+      if (!cleaned.ok) {
+        ok = false;
+        messages.push(cleaned.stderr || `Could not remove ${relative}`);
+      }
+    }
+
+    return { ok, message: messages.join('\n').trim() };
+  } finally {
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch {
+      /* ignore cleanup failures */
+    }
+  }
 }
 
 async function stashPop(repo, ref) {
@@ -811,8 +1108,68 @@ async function runScriptedRebase(repo, base, todo, message) {
 }
 
 /**
+ * Temporarily stash all local changes before an operation that needs a clean
+ * working tree/index (such as a middle-of-history squash or message rewrite).
+ */
+async function preserveLocalChanges(repo, label) {
+  const status = await getStatus(repo);
+  if (status.files.length === 0) return { active: false };
+  if (status.files.some((file) => file.type === 'unmerged')) {
+    return { active: false, error: 'Resolve merge conflicts before rewriting history.' };
+  }
+
+  const marker = `repobench-${label}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const saved = await git(repo, ['stash', 'push', '--include-untracked', '-m', marker]);
+  if (!saved.ok) {
+    return {
+      active: false,
+      error: saved.stderr || computedMessage(saved) || 'Could not preserve local changes.',
+    };
+  }
+
+  const top = await git(repo, ['stash', 'list', '-1', '--pretty=format:%s']);
+  if (!top.ok || !top.stdout.includes(marker)) {
+    return { active: false, error: 'Could not preserve local changes.' };
+  }
+  return { active: true, marker };
+}
+
+function computedMessage(result) {
+  return (result.stdout + result.stderr).trim();
+}
+
+async function restoreLocalChanges(repo, preserved) {
+  if (!preserved || !preserved.active) return { ok: true, message: '' };
+
+  const top = await git(repo, ['stash', 'list', '-1', '--pretty=format:%s']);
+  if (!top.ok || !top.stdout.includes(preserved.marker)) {
+    return { ok: false, message: 'The saved local changes could not be found in the stash.' };
+  }
+
+  const popped = await git(repo, ['stash', 'pop', '--index', 'stash@{0}']);
+  if (popped.ok) return { ok: true, message: '' };
+  return {
+    ok: false,
+    message: computedMessage(popped) || 'Could not restore local changes.',
+  };
+}
+
+async function finishWithLocalChanges(repo, preserved, result) {
+  const restored = await restoreLocalChanges(repo, preserved);
+  if (restored.ok) return result;
+  const prefix = result.ok
+    ? 'Commits were squashed, but local changes could not be restored automatically.'
+    : `${result.message || 'History rewrite failed.'}\nLocal changes could not be restored automatically.`;
+  return {
+    ok: false,
+    message: `${prefix} ${restored.message}\nYour changes are preserved in stash@{0}.`,
+  };
+}
+
+/**
  * Squash a contiguous range of commits on the current branch.
  * Tip ranges use reset --soft; middle ranges use a scripted interactive rebase.
+ * Local working-copy changes are stashed and restored around the rewrite.
  */
 async function squashRange(repo, oldest, newest, message) {
   if (!oldest || !newest) return { ok: false, message: 'Select a commit range.' };
@@ -850,27 +1207,35 @@ async function squashRange(repo, oldest, newest, message) {
     };
   }
 
-  if (newestSha === head) {
-    const reset = await git(repo, ['reset', '--soft', base]);
-    if (!reset.ok) return toResult(reset);
-    return toResult(await git(repo, ['commit', '-m', message]));
+  // Validate the commit list before touching the working copy.
+  let list = [];
+  let oldestIndex = -1;
+  let newestIndex = -1;
+  if (newestSha !== head) {
+    const log = await git(repo, ['log', '--reverse', '--format=%H%x1f%s', `${base}..HEAD`]);
+    if (!log.ok) return toResult(log);
+    list = log.stdout
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => {
+        const [hash, subject] = line.split('\x1f');
+        return { hash, subject: subject || '' };
+      });
+    oldestIndex = list.findIndex((commit) => commit.hash === oldestSha);
+    newestIndex = list.findIndex((commit) => commit.hash === newestSha);
+    if (oldestIndex === -1 || newestIndex === -1 || oldestIndex >= newestIndex) {
+      return { ok: false, message: 'The selected range could not be found.' };
+    }
   }
 
-  const log = await git(repo, ['log', '--reverse', '--format=%H%x1f%s', `${base}..HEAD`]);
-  if (!log.ok) return toResult(log);
+  const preserved = await preserveLocalChanges(repo, 'squash');
+  if (preserved.error) return { ok: false, message: preserved.error };
 
-  const list = log.stdout
-    .split('\n')
-    .filter(Boolean)
-    .map((line) => {
-      const [hash, subject] = line.split('\x1f');
-      return { hash, subject: subject || '' };
-    });
-
-  const oldestIndex = list.findIndex((commit) => commit.hash === oldestSha);
-  const newestIndex = list.findIndex((commit) => commit.hash === newestSha);
-  if (oldestIndex === -1 || newestIndex === -1 || oldestIndex >= newestIndex) {
-    return { ok: false, message: 'The selected range could not be found.' };
+  if (newestSha === head) {
+    const reset = await git(repo, ['reset', '--soft', base]);
+    if (!reset.ok) return finishWithLocalChanges(repo, preserved, toResult(reset));
+    const committed = toResult(await git(repo, ['commit', '-m', message]));
+    return finishWithLocalChanges(repo, preserved, committed);
   }
 
   const todo = list
@@ -881,7 +1246,11 @@ async function squashRange(repo, oldest, newest, message) {
     .join('\n');
 
   const result = await runScriptedRebase(repo, base, todo, message);
-  return result.ok ? { ok: true, message: 'Commits squashed.' } : result;
+  return finishWithLocalChanges(
+    repo,
+    preserved,
+    result.ok ? { ok: true, message: 'Commits squashed.' } : result,
+  );
 }
 
 async function editCommitMessage(repo, hash, message) {
@@ -1411,7 +1780,9 @@ module.exports = {
   stageAll,
   unstage,
   unstageAll,
+  untrack,
   discard,
+  trash,
   commit,
   amendMessage,
   applyHunk,

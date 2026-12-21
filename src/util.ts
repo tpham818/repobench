@@ -48,6 +48,15 @@ const CODE_MAP: Record<string, StatusInfo> = {
   U: { letter: 'U', kind: 'conflict', label: 'Unmerged' },
 };
 
+/**
+ * Stable identity for a working-copy row. An untracked file can coexist with
+ * a staged deletion of the same path (for example after "Untrack"), so the
+ * path alone is not unique.
+ */
+export function fileKey(file: Pick<FileStatus, 'path' | 'untracked'>): string {
+  return `${file.untracked ? 'untracked' : 'tracked'}:${file.path}`;
+}
+
 export function statusInfo(file: FileStatus): StatusInfo {
   if (file.untracked) return { letter: 'U', kind: 'untracked', label: 'Untracked' };
   if (file.type === 'unmerged') return { letter: '!', kind: 'conflict', label: 'Conflict' };

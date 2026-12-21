@@ -1,18 +1,25 @@
-import type { FileStatus, Identity, SelectedFile, Status } from '../types';
-import { pluralize, statusInfo } from '../util';
+import type { FileStatus, Identity, Status } from '../types';
+import { fileKey, pluralize, statusInfo } from '../util';
 import { Avatar } from './Avatar';
 import { FileIcon } from './FileIcon';
 import { Icon } from './Icon';
 
+type SelectModifiers = {
+  shiftKey: boolean;
+  metaKey: boolean;
+  ctrlKey: boolean;
+};
+
 export function WorkingCopy({
   status,
   identity,
-  selectedFile,
+  selectedKeys,
   subject,
   body,
   amend,
   busy,
   onSelectFile,
+  onFileContextMenu,
   onSubject,
   onBody,
   onAmend,
@@ -27,12 +34,13 @@ export function WorkingCopy({
 }: {
   status: Status | null;
   identity: Identity;
-  selectedFile: SelectedFile | null;
+  selectedKeys: Set<string>;
   subject: string;
   body: string;
   amend: boolean;
   busy: boolean;
-  onSelectFile: (file: SelectedFile) => void;
+  onSelectFile: (file: FileStatus, modifiers: SelectModifiers) => void;
+  onFileContextMenu: (file: FileStatus, anchor: { x: number; y: number }) => void;
   onSubject: (value: string) => void;
   onBody: (value: string) => void;
   onAmend: (value: boolean) => void;
@@ -55,7 +63,10 @@ export function WorkingCopy({
   const conflicts = files.filter((file) => file.type === 'unmerged');
   const canCommit = !busy && subject.trim().length > 0 && (staged.length > 0 || amend);
 
-  const sorted = [...files].sort((a, b) => a.path.localeCompare(b.path));
+  const sorted = [...files].sort(
+    (a, b) => a.path.localeCompare(b.path) || Number(a.untracked) - Number(b.untracked),
+  );
+  const selectedCount = files.filter((file) => selectedKeys.has(fileKey(file))).length;
 
   const keyDown = (event: React.KeyboardEvent) => {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && canCommit) {
@@ -195,11 +206,12 @@ export function WorkingCopy({
         <div className="file-list-scroll">
           {sorted.map((file) => (
             <FileRow
-              key={file.path}
+              key={fileKey(file)}
               file={file}
-              active={selectedFile?.path === file.path}
+              selected={selectedKeys.has(fileKey(file))}
               busy={busy}
-              onSelect={() => onSelectFile({ path: file.path, untracked: file.untracked })}
+              onSelect={(modifiers) => onSelectFile(file, modifiers)}
+              onContextMenu={(anchor) => onFileContextMenu(file, anchor)}
               onToggleStage={() => onToggleStage(file)}
               onDiscard={() => onDiscard([file])}
             />
@@ -217,6 +229,7 @@ export function WorkingCopy({
         </div>
         <div className="file-list-footer">
           {pluralize(files.length, 'changed file')}
+          {selectedCount > 1 && <span>{selectedCount} selected</span>}
           <span className="spacer" />
           {staged.length > 0 && <span>{staged.length} staged</span>}
           {unstaged.length > 0 && <span>{unstaged.length} unstaged</span>}
@@ -228,16 +241,18 @@ export function WorkingCopy({
 
 function FileRow({
   file,
-  active,
+  selected,
   busy,
   onSelect,
+  onContextMenu,
   onToggleStage,
   onDiscard,
 }: {
   file: FileStatus;
-  active: boolean;
+  selected: boolean;
   busy: boolean;
-  onSelect: () => void;
+  onSelect: (modifiers: SelectModifiers) => void;
+  onContextMenu: (anchor: { x: number; y: number }) => void;
   onToggleStage: () => void;
   onDiscard: () => void;
 }) {
@@ -247,12 +262,31 @@ function FileRow({
 
   return (
     <div
-      className={`file-row ${active ? 'active' : ''}`}
-      onClick={onSelect}
+      className={`file-row ${selected ? 'active' : ''}`}
+      onClick={(event) => {
+        onSelect({
+          shiftKey: event.shiftKey,
+          metaKey: event.metaKey,
+          ctrlKey: event.ctrlKey,
+        });
+      }}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        onContextMenu({ x: event.clientX, y: event.clientY });
+      }}
       role="button"
+      aria-selected={selected}
       tabIndex={0}
       onKeyDown={(event) => {
-        if (event.key === 'Enter' || event.key === ' ') onSelect();
+        if (event.target !== event.currentTarget) return;
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          onSelect({
+            shiftKey: event.shiftKey,
+            metaKey: event.metaKey,
+            ctrlKey: event.ctrlKey,
+          });
+        }
       }}
     >
       <button

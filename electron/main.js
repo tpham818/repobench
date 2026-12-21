@@ -70,7 +70,9 @@ const REPO_FN = {
   'repo:stageAll': (repo) => git.stageAll(repo),
   'repo:unstage': (repo, paths) => git.unstage(repo, paths),
   'repo:unstageAll': (repo) => git.unstageAll(repo),
+  'repo:untrack': (repo, paths) => git.untrack(repo, paths),
   'repo:discard': (repo, entries) => git.discard(repo, entries),
+  'repo:trash': (repo, entries) => git.trash(repo, entries, (target) => shell.trashItem(target)),
   'repo:applyHunk': (repo, patch, mode) => git.applyHunk(repo, patch, mode),
   'repo:commit': (repo, message, amend, signOff) =>
     git.commit(repo, message, amend, signOff === true),
@@ -79,8 +81,8 @@ const REPO_FN = {
   'repo:pull': (repo) => git.pull(repo),
   'repo:fetch': (repo) => git.fetchRemotes(repo),
   'repo:stashList': (repo) => git.stashList(repo),
-  'repo:stashSave': (repo, message, includeUntracked) =>
-    git.stashSave(repo, message, includeUntracked !== false),
+  'repo:stashSave': (repo, message, includeUntracked, entries) =>
+    git.stashSave(repo, message, includeUntracked !== false, entries),
   'repo:stashPop': (repo, ref) => git.stashPop(repo, ref),
   'repo:stashApply': (repo, ref, options) => git.stashApply(repo, ref, options),
   'repo:stashDrop': (repo, ref) => git.stashDrop(repo, ref),
