@@ -14,80 +14,83 @@ export const LANE_COLORS = [
 export type GraphEdge = {
   fromLane: number;
   fromRow: number;
+  /** Lane the line runs down between the two commits. */
+  lane: number;
   toLane: number;
   toRow: number;
-  color: string;
 };
 
 export type GraphInfo = {
   laneOf: Map<string, number>;
-  rowOf: Map<string, number>;
   edges: GraphEdge[];
-  maxLane: number;
+  /** Number of lanes in use at each row, so rows only indent as far as needed. */
+  rowLanes: number[];
 };
 
 /**
  * Assigns lanes to a newest-first commit list so the history graph can draw
- * parallel branches. Approximate but stable for normal (non-pathological) DAGs.
+ * parallel branches. Each line keeps its own lane until it reaches its parent,
+ * and the lane is then reused, so the graph is only as wide as the number of
+ * branches open at the same time.
  */
 export function buildGraph(commits: Commit[]): GraphInfo {
   const rowOf = new Map<string, number>();
   commits.forEach((commit, index) => rowOf.set(commit.hash, index));
 
+  // The commit each lane is heading down to, or null when the lane is free.
   const lanes: (string | null)[] = [];
   const laneOf = new Map<string, number>();
-  let maxLane = 0;
+  const rowLanes: number[] = [];
+  const lines: { from: string; to: string; lane: number }[] = [];
 
-  commits.forEach((commit) => {
-    let lane = lanes.indexOf(commit.hash);
-    if (lane === -1) {
-      const free = lanes.indexOf(null);
-      if (free === -1) {
-        lane = lanes.length;
-        lanes.push(commit.hash);
-      } else {
-        lane = free;
-        lanes[free] = commit.hash;
-      }
-    }
+  const claimLane = (hash: string) => {
+    const free = lanes.indexOf(null);
+    if (free === -1) return lanes.push(hash) - 1;
+    lanes[free] = hash;
+    return free;
+  };
+
+  commits.forEach((commit, row) => {
+    const reserved = lanes.indexOf(commit.hash);
+    const lane = reserved === -1 ? claimLane(commit.hash) : reserved;
     laneOf.set(commit.hash, lane);
-    maxLane = Math.max(maxLane, lane);
+    const lanesAbove = lanes.length;
 
-    const [first, ...rest] = commit.parents;
-    lanes[lane] = first && rowOf.has(first) ? first : null;
+    // Every line heading for this commit ends here, so free all of their lanes.
+    lanes.forEach((hash, index) => {
+      if (hash === commit.hash) lanes[index] = null;
+    });
 
-    for (const parent of rest) {
-      if (!rowOf.has(parent)) continue;
-      if (!lanes.includes(parent)) {
-        const free = lanes.indexOf(null);
-        if (free === -1) lanes.push(parent);
-        else lanes[free] = parent;
+    commit.parents.forEach((parent, index) => {
+      const parentRow = rowOf.get(parent);
+      if (parentRow === undefined) return;
+      let line = lane;
+      // With skewed commit dates a parent can be listed above its child. It is
+      // already placed, so it must not hold a lane open.
+      if (parentRow > row) {
+        if (index === 0) {
+          lanes[lane] = parent;
+        } else {
+          const existing = lanes.indexOf(parent);
+          line = existing === -1 ? claimLane(parent) : existing;
+        }
       }
-    }
+      lines.push({ from: commit.hash, to: parent, lane: line });
+    });
 
     while (lanes.length > 0 && lanes[lanes.length - 1] === null) lanes.pop();
+    rowLanes.push(Math.max(lanesAbove, lanes.length));
   });
 
-  const edges: GraphEdge[] = [];
-  commits.forEach((commit) => {
-    const fromLane = laneOf.get(commit.hash);
-    const fromRow = rowOf.get(commit.hash);
-    if (fromLane === undefined || fromRow === undefined) return;
-    for (const parent of commit.parents) {
-      const toLane = laneOf.get(parent);
-      const toRow = rowOf.get(parent);
-      if (toLane === undefined || toRow === undefined) continue;
-      edges.push({
-        fromLane,
-        fromRow,
-        toLane,
-        toRow,
-        color: LANE_COLORS[fromLane % LANE_COLORS.length],
-      });
-    }
-  });
+  const edges = lines.map(({ from, to, lane }) => ({
+    fromLane: laneOf.get(from)!,
+    fromRow: rowOf.get(from)!,
+    lane,
+    toLane: laneOf.get(to)!,
+    toRow: rowOf.get(to)!,
+  }));
 
-  return { laneOf, rowOf, edges, maxLane };
+  return { laneOf, edges, rowLanes };
 }
 
 export function laneColor(lane: number): string {
