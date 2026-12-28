@@ -6,7 +6,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { diffTotals, parseDiff } from '../diff';
-import { buildGraph, laneColor } from '../graph';
+import { buildGraph, laneColor, type GraphEdge } from '../graph';
 import type { Commit, Notify } from '../types';
 import { longDate, monthLabel, shortDate } from '../util';
 import { Avatar } from './Avatar';
@@ -15,7 +15,25 @@ import { Icon } from './Icon';
 
 const ROW_H = 68;
 const GROUP_H = 36;
-const LANE_W = 14;
+const LANE_W = 10;
+const GRAPH_PAD = 8;
+// Height of the bend where a line changes lanes. Must stay under half a row.
+const BEND_H = 24;
+
+const laneX = (lane: number) => GRAPH_PAD + lane * LANE_W;
+
+/** Runs straight down the edge's lane, bending only right next to a commit. */
+function edgePath(edge: GraphEdge, y1: number, y2: number): string {
+  const x1 = laneX(edge.fromLane);
+  const x = laneX(edge.lane);
+  const x2 = laneX(edge.toLane);
+  if (y2 <= y1) return `M ${x1} ${y1} L ${x2} ${y2}`;
+  let d = `M ${x1} ${y1}`;
+  if (x !== x1) d += ` C ${x1} ${y1 + BEND_H}, ${x} ${y1}, ${x} ${y1 + BEND_H}`;
+  if (x !== x2) d += ` L ${x} ${y2 - BEND_H} C ${x} ${y2}, ${x2} ${y2 - BEND_H}, ${x2} ${y2}`;
+  else d += ` L ${x2} ${y2}`;
+  return d;
+}
 
 const REF_RANK: Record<string, number> = {
   head: 0,
@@ -155,22 +173,28 @@ export function HistoryView({
   const groups = useMemo(() => groupByMonth(visible), [visible]);
   const graph = useMemo(() => buildGraph(visible), [visible]);
   const showGraph = !searching;
-  const graphWidth = showGraph ? (graph.maxLane + 1) * LANE_W + 14 : 14;
+  const graphWidth = GRAPH_PAD * 2 + Math.max(0, ...graph.rowLanes) * LANE_W;
+
+  // Text starts right after the lanes in use at that row, not the widest row.
+  const rowIndent = (row: number) =>
+    showGraph ? GRAPH_PAD + (graph.rowLanes[row] ?? 1) * LANE_W + 10 : 24;
 
   const layout = useMemo(() => {
     const items: (
-      | { type: 'group'; label: string; y: number }
-      | { type: 'commit'; commit: Commit; y: number }
+      | { type: 'group'; label: string; y: number; row: number }
+      | { type: 'commit'; commit: Commit; y: number; row: number }
     )[] = [];
     const yOf = new Map<string, number>();
     let y = 0;
+    let row = 0;
     for (const group of groups) {
-      items.push({ type: 'group', label: group.label, y });
+      items.push({ type: 'group', label: group.label, y, row });
       y += GROUP_H;
       for (const commit of group.commits) {
         yOf.set(commit.hash, y);
-        items.push({ type: 'commit', commit, y });
+        items.push({ type: 'commit', commit, y, row });
         y += ROW_H;
+        row += 1;
       }
     }
     return { items, yOf, height: y };
@@ -507,19 +531,12 @@ export function HistoryView({
                     if (!from || !to) return null;
                     const y1 = (layout.yOf.get(from.hash) ?? 0) + ROW_H / 2;
                     const y2 = (layout.yOf.get(to.hash) ?? 0) + ROW_H / 2;
-                    const x1 = 8 + edge.fromLane * LANE_W;
-                    const x2 = 8 + edge.toLane * LANE_W;
-                    const dy = Math.max(16, Math.min(56, Math.abs(y2 - y1) / 2));
-                    const d =
-                      x1 === x2
-                        ? `M ${x1} ${y1} L ${x2} ${y2}`
-                        : `M ${x1} ${y1} C ${x1} ${y1 + dy}, ${x2} ${y2 - dy}, ${x2} ${y2}`;
                     return (
                       <path
                         key={`${index}:${from.hash}:${to.hash}`}
-                        d={d}
+                        d={edgePath(edge, y1, y2)}
                         fill="none"
-                        stroke={laneColor(edge.fromLane)}
+                        stroke={laneColor(edge.lane)}
                         strokeWidth={2}
                         strokeLinecap="round"
                       />
@@ -531,9 +548,9 @@ export function HistoryView({
                     return (
                       <circle
                         key={commit.hash}
-                        cx={8 + lane * LANE_W}
+                        cx={laneX(lane)}
                         cy={y}
-                        r={4.5}
+                        r={3.5}
                         fill="var(--bg)"
                         stroke={laneColor(lane)}
                         strokeWidth={2}
@@ -548,7 +565,7 @@ export function HistoryView({
                   <div
                     className="commit-group"
                     key={`group:${item.label}`}
-                    style={{ height: GROUP_H, paddingLeft: graphWidth + 10 }}
+                    style={{ height: GROUP_H, paddingLeft: rowIndent(item.row) }}
                   >
                     {item.label}
                   </div>
@@ -560,7 +577,7 @@ export function HistoryView({
                     multi={selectedCount > 1 && selection.has(item.commit.hash)}
                     primary={item.commit.hash === selectedCommit}
                     head={item.commit.hash === headHash}
-                    style={{ height: ROW_H, paddingLeft: graphWidth + 10 }}
+                    style={{ height: ROW_H, paddingLeft: rowIndent(item.row) }}
                     onClick={(event) => handleRowClick(item.commit, event)}
                     onContextMenu={(event) => handleRowContext(item.commit, event)}
                   />
