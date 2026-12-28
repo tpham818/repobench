@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { Branch } from '../types';
-import { basename } from '../util';
+import { basename, countBranches } from '../util';
 import { Icon } from './Icon';
 
 type MenuItemProps = {
@@ -26,6 +26,36 @@ function MenuItem({ icon, label, disabled, danger, title, onSelect }: MenuItemPr
       <span>{label}</span>
     </button>
   );
+}
+
+/** Close a menu on Escape or on a press outside the returned ref. */
+function useDismiss(onClose: () => void) {
+  const ref = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const onDown = (event: MouseEvent) => {
+      if (ref.current && !ref.current.contains(event.target as Node)) onClose();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') onClose();
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [onClose]);
+
+  return ref;
+}
+
+function menuPosition(anchor: { x: number; y: number }) {
+  const width = 280;
+  const left = Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8));
+  const top = Math.max(52, Math.min(anchor.y, window.innerHeight - 220));
+  const maxHeight = Math.max(180, window.innerHeight - top - 8);
+  return { left, top, width, maxHeight };
 }
 
 export function BranchContextMenu({
@@ -81,22 +111,7 @@ export function BranchContextMenu({
   onRemoteRename: (branch: Branch) => void;
   onRemoteDelete: (branch: Branch) => void;
 }) {
-  const ref = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const onDown = (event: MouseEvent) => {
-      if (ref.current && !ref.current.contains(event.target as Node)) onClose();
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onClose();
-    };
-    window.addEventListener('mousedown', onDown);
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [onClose]);
+  const ref = useDismiss(onClose);
 
   const isCurrent = !branch.remote && branch.name === currentBranch;
   const worktrees = !branch.remote
@@ -110,10 +125,7 @@ export function BranchContextMenu({
   const worktree = otherWorktrees[0] ?? null;
   const multipleWorktrees = otherWorktrees.length > 1;
   const showWorktreeList = otherWorktrees.length > 0 && (isCurrent || multipleWorktrees);
-  const width = 280;
-  const left = Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8));
-  const top = Math.max(52, Math.min(anchor.y, window.innerHeight - 220));
-  const maxHeight = Math.max(180, window.innerHeight - top - 8);
+  const { left, top, width, maxHeight } = menuPosition(anchor);
 
   const select = (action: (branch: Branch) => void) => {
     onClose();
@@ -359,6 +371,57 @@ export function BranchContextMenu({
         label="Copy Branch Name to Clipboard"
         disabled={busy}
         onSelect={() => select(onCopyName)}
+      />
+    </div>
+  );
+}
+
+/** Actions for several local branches selected in the sidebar. */
+export function BranchBulkContextMenu({
+  branches,
+  deletableCount,
+  allPinned,
+  anchor,
+  busy,
+  onClose,
+  onPin,
+  onDelete,
+}: {
+  branches: Branch[];
+  deletableCount: number;
+  allPinned: boolean;
+  anchor: { x: number; y: number };
+  busy: boolean;
+  onClose: () => void;
+  onPin: (branches: Branch[], pinned: boolean) => void;
+  onDelete: (branches: Branch[]) => void;
+}) {
+  const ref = useDismiss(onClose);
+
+  return (
+    <div className="branch-context-menu" style={menuPosition(anchor)} ref={ref}>
+      <MenuItem
+        icon="pin"
+        label={`${allPinned ? 'Unpin' : 'Pin'} ${countBranches(branches.length)}`}
+        disabled={busy}
+        onSelect={() => {
+          onClose();
+          onPin(branches, !allPinned);
+        }}
+      />
+      <div className="branch-context-sep" />
+      <MenuItem
+        icon="trash"
+        label={`Delete ${countBranches(deletableCount || branches.length)}…`}
+        danger
+        disabled={busy || deletableCount === 0}
+        title={
+          deletableCount < branches.length ? 'Checked-out branches cannot be deleted' : undefined
+        }
+        onSelect={() => {
+          onClose();
+          onDelete(branches);
+        }}
       />
     </div>
   );

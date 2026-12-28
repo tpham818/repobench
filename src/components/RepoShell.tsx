@@ -16,8 +16,8 @@ import type {
   View,
   Worktree,
 } from '../types';
-import { basename, fileKey, pluralize } from '../util';
-import { BranchContextMenu } from './BranchContextMenu';
+import { basename, countBranches, fileKey, pluralize } from '../util';
+import { BranchBulkContextMenu, BranchContextMenu } from './BranchContextMenu';
 import { BranchMenu } from './BranchMenu';
 import { FileContextMenu } from './FileContextMenu';
 import { HistoryView } from './HistoryView';
@@ -121,7 +121,8 @@ export function RepoShell({
   const [newBranchName, setNewBranchName] = useState('');
   const [newBranchParent, setNewBranchParent] = useState('');
   const [newBranchCheckout, setNewBranchCheckout] = useState(true);
-  const [deleteBranchTarget, setDeleteBranchTarget] = useState<Branch | null>(null);
+  const [deleteBranchTargets, setDeleteBranchTargets] = useState<Branch[]>([]);
+  const [deleteBranchesKept, setDeleteBranchesKept] = useState<string[]>([]);
   const [deleteRemoteBranch, setDeleteRemoteBranch] = useState(false);
   const [forceDeleteBranch, setForceDeleteBranch] = useState(false);
   const [stashPromptOpen, setStashPromptOpen] = useState(false);
@@ -137,6 +138,11 @@ export function RepoShell({
     branch: Branch;
     anchor: { x: number; y: number };
   } | null>(null);
+  // Two or more local branches selected in the sidebar, otherwise empty: a
+  // single selection is simply the branch whose history is being viewed.
+  const [selectedBranchNames, setSelectedBranchNames] = useState<string[]>([]);
+  const branchSelectionAnchor = useRef<string | null>(null);
+  const [branchBulkAnchor, setBranchBulkAnchor] = useState<{ x: number; y: number } | null>(null);
   const [renameBranchTarget, setRenameBranchTarget] = useState<Branch | null>(null);
   const [renameBranchName, setRenameBranchName] = useState('');
   const [renameRemoteTarget, setRenameRemoteTarget] = useState<Branch | null>(null);
@@ -173,6 +179,28 @@ export function RepoShell({
     const keys = new Set(fileMenu.keys);
     return sortedFiles.filter((file) => keys.has(fileKey(file)));
   }, [fileMenu, sortedFiles]);
+
+  const multiSelection = useMemo(() => {
+    const names = new Set(selectedBranchNames);
+    const existing = branches.filter((branch) => !branch.remote && names.has(branch.name));
+    return existing.length > 1 ? existing : [];
+  }, [selectedBranchNames, branches]);
+  const multiBranches = useMemo(
+    () => multiSelection.map((branch) => branch.name),
+    [multiSelection],
+  );
+  const deleteUpstreams = [
+    ...new Set(deleteBranchTargets.map((branch) => branch.upstream).filter(Boolean)),
+  ];
+
+  // Navigating anywhere outside the selected branches drops the selection.
+  useEffect(() => {
+    setSelectedBranchNames((prev) =>
+      prev.length === 0 || (view === 'branch' && branchName && prev.includes(branchName))
+        ? prev
+        : [],
+    );
+  }, [view, branchName, repoPath]);
 
   const refresh = useCallback(async () => {
     try {
@@ -755,17 +783,62 @@ export function RepoShell({
     }
   };
 
-  const handleTogglePin = async (branch: Branch) => {
-    const isPinned = pinnedBranches.includes(branch.name);
+  const handlePinBranches = async (targets: Branch[], pinned: boolean) => {
+    const names = targets.map((branch) => branch.name);
+    const label = names.length === 1 ? names[0] : countBranches(names.length);
     const result = await run(
-      () => api.setBranchPinned(repoPath, branch.name, !isPinned),
-      isPinned ? `Unpinned ${branch.name}` : `Pinned ${branch.name}`,
+      () => api.setBranchesPinned(repoPath, names, pinned),
+      `${pinned ? 'Pinned' : 'Unpinned'} ${label}`,
     );
     if (result.ok) {
-      setPinnedBranches((prev) =>
-        isPinned ? prev.filter((name) => name !== branch.name) : [...prev, branch.name],
-      );
+      setPinnedBranches((prev) => {
+        const others = prev.filter((name) => !names.includes(name));
+        return pinned ? [...others, ...names] : others;
+      });
     }
+  };
+
+  const isCheckedOut = (branch: Branch) =>
+    branch.name === status?.branch || Boolean(branch.worktree) || branch.worktrees.length > 0;
+
+  const handleLocalBranchClick = (
+    branch: Branch,
+    modifiers: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean },
+    order: string[],
+  ) => {
+    const { name } = branch;
+    const viewed = view === 'branch' && branchName && order.includes(branchName) ? branchName : null;
+    const selected = multiBranches.length > 0 ? multiBranches : viewed ? [viewed] : [];
+    let next = [name];
+
+    if (modifiers.shiftKey) {
+      const last = branchSelectionAnchor.current;
+      const anchor = order.indexOf((last && selected.includes(last) ? last : viewed) ?? name);
+      const index = order.indexOf(name);
+      next = order.slice(Math.min(anchor, index), Math.max(anchor, index) + 1);
+      branchSelectionAnchor.current = order[anchor];
+    } else {
+      if (modifiers.metaKey || modifiers.ctrlKey) {
+        const toggled = selected.includes(name)
+          ? selected.filter((item) => item !== name)
+          : [...selected, name];
+        if (toggled.length > 0) next = order.filter((item) => toggled.includes(item));
+      }
+      branchSelectionAnchor.current = name;
+    }
+
+    setSelectedBranchNames(next.length > 1 ? next : []);
+    // The history pane always shows one of the selected branches.
+    if (!viewed || !next.includes(viewed)) onSelectBranch(next.includes(name) ? name : next[0]);
+  };
+
+  const handleBranchMenu = (branch: Branch, anchor: { x: number; y: number }) => {
+    if (!branch.remote && multiBranches.includes(branch.name)) {
+      setBranchBulkAnchor(anchor);
+      return;
+    }
+    setSelectedBranchNames([]);
+    setBranchContext({ branch, anchor });
   };
 
   const handleMerge = (branch: Branch) => {
@@ -794,24 +867,39 @@ export function RepoShell({
     if (result.ok) setMergeTarget(null);
   };
 
-  const handleDeleteBranch = (branch: Branch) => {
-    setDeleteBranchTarget(branch);
+  const handleDeleteBranches = (targets: Branch[]) => {
+    setDeleteBranchTargets(targets.filter((branch) => !isCheckedOut(branch)));
+    setDeleteBranchesKept(targets.filter(isCheckedOut).map((branch) => branch.name));
     setDeleteRemoteBranch(false);
     setForceDeleteBranch(false);
   };
 
-  const confirmDeleteBranch = async () => {
-    if (!deleteBranchTarget || busy) return;
-    const target = deleteBranchTarget;
-    const result = await run(
-      () =>
-        api.deleteBranch(repoPath, target.name, {
+  const confirmDeleteBranches = async () => {
+    if (deleteBranchTargets.length === 0 || busy) return;
+    const targets = deleteBranchTargets;
+    const names = targets.map((branch) => branch.name);
+    let deleted: string[] = [];
+    await run(
+      async () => {
+        const result = await api.deleteBranches(repoPath, names, {
           deleteRemote: deleteRemoteBranch,
           force: forceDeleteBranch,
-        }),
-      `Deleted ${target.name}`,
+        });
+        deleted = result.deleted;
+        // Leave a deleted branch's history before the refresh tries to load it.
+        if (view === 'branch' && branchName && deleted.includes(branchName)) onView('history');
+        if (!result.ok && deleted.length > 0 && names.length > 1) {
+          return {
+            ok: false,
+            message: `Deleted ${deleted.length} of ${countBranches(names.length)}.\n${result.message}`,
+          };
+        }
+        return result;
+      },
+      `Deleted ${names.length === 1 ? names[0] : countBranches(names.length)}`,
     );
-    if (result.ok) setDeleteBranchTarget(null);
+    // Keep whatever Git refused in the dialog so it can be retried with force.
+    setDeleteBranchTargets(targets.filter((branch) => !deleted.includes(branch.name)));
   };
 
   const openCreateBranch = (parent?: string) => {
@@ -1119,9 +1207,11 @@ export function RepoShell({
           busy={busy}
           selectedBranch={view === 'branch' ? branchName ?? null : null}
           onView={onView}
+          multiSelected={multiBranches}
           onSelectBranch={(branchItem) => onSelectBranch(branchItem.name)}
+          onLocalBranchClick={handleLocalBranchClick}
           onCheckoutBranch={handleCheckout}
-          onBranchMenu={(branchItem, anchor) => setBranchContext({ branch: branchItem, anchor })}
+          onBranchMenu={handleBranchMenu}
           onRequestCreateBranch={() => openCreateBranch()}
           onCreateTag={handleCreateTag}
           onDeleteTag={handleDeleteTag}
@@ -1256,7 +1346,7 @@ export function RepoShell({
             setBranchContext({ branch: branchItem, anchor })
           }
           onMerge={handleMerge}
-          onDelete={handleDeleteBranch}
+          onDelete={(branch) => handleDeleteBranches([branch])}
           onCreateRequest={openCreateBranch}
         />
       )}
@@ -1272,13 +1362,15 @@ export function RepoShell({
           onClose={() => setBranchContext(null)}
           onCheckout={handleCheckout}
           onSwitchWorktree={onSwitchWorktree}
-          onPin={handleTogglePin}
+          onPin={(branch) =>
+            handlePinBranches([branch], !pinnedBranches.includes(branch.name))
+          }
           onPull={handleBranchPull}
           onPush={handleBranchPush}
           onForcePush={handleBranchForcePush}
           onMerge={handleMerge}
           onRename={openRenameBranch}
-          onDelete={handleDeleteBranch}
+          onDelete={(branch) => handleDeleteBranches([branch])}
           onCreateBranch={(branch) => openCreateBranch(branch.name)}
           onCreateTag={openCreateTagFrom}
           onCreatePullRequest={handleCreatePullRequest}
@@ -1288,6 +1380,19 @@ export function RepoShell({
           onRemoteTrack={handleRemoteTrack}
           onRemoteRename={openRenameRemote}
           onRemoteDelete={setDeleteRemoteTarget}
+        />
+      )}
+
+      {branchBulkAnchor && multiSelection.length > 0 && (
+        <BranchBulkContextMenu
+          branches={multiSelection}
+          deletableCount={multiSelection.filter((branch) => !isCheckedOut(branch)).length}
+          allPinned={multiBranches.every((name) => pinnedBranches.includes(name))}
+          anchor={branchBulkAnchor}
+          busy={busy}
+          onClose={() => setBranchBulkAnchor(null)}
+          onPin={handlePinBranches}
+          onDelete={handleDeleteBranches}
         />
       )}
 
@@ -1742,20 +1847,37 @@ export function RepoShell({
         </div>
       )}
 
-      {deleteBranchTarget && (
+      {deleteBranchTargets.length > 0 && (
         <div
           className="modal-backdrop"
           onClick={() => {
-            if (!busy) setDeleteBranchTarget(null);
+            if (!busy) setDeleteBranchTargets([]);
           }}
           role="presentation"
         >
           <div className="modal" onClick={(event) => event.stopPropagation()}>
-            <div className="modal-title">Delete Branch</div>
-            <p className="modal-copy">
-              Delete <strong>{deleteBranchTarget.name}</strong>?
-            </p>
-            {deleteBranchTarget.upstream && (
+            <div className="modal-title">
+              {deleteBranchTargets.length === 1
+                ? 'Delete Branch'
+                : `Delete ${countBranches(deleteBranchTargets.length)}`}
+            </div>
+            {deleteBranchTargets.length === 1 ? (
+              <p className="modal-copy">
+                Delete <strong>{deleteBranchTargets[0].name}</strong>?
+              </p>
+            ) : (
+              <ul className="modal-list">
+                {deleteBranchTargets.map((branch) => (
+                  <li key={branch.name}>{branch.name}</li>
+                ))}
+              </ul>
+            )}
+            {deleteBranchesKept.length > 0 && (
+              <p className="modal-copy">
+                Checked out, so not deleted: <strong>{deleteBranchesKept.join(', ')}</strong>
+              </p>
+            )}
+            {deleteUpstreams.length > 0 && (
               <div className="modal-options">
                 <label className="checkbox">
                   <input
@@ -1763,10 +1885,10 @@ export function RepoShell({
                     checked={deleteRemoteBranch}
                     onChange={(event) => setDeleteRemoteBranch(event.target.checked)}
                   />
-                  Also delete the tracked remote branch
+                  Also delete the tracked remote branch{deleteUpstreams.length === 1 ? '' : 'es'}
                 </label>
-                <span className="modal-option-desc">
-                  {deleteBranchTarget.upstream}
+                <span className="modal-option-desc modal-upstreams">
+                  {deleteUpstreams.join(', ')}
                 </span>
               </div>
             )}
@@ -1784,23 +1906,26 @@ export function RepoShell({
               </span>
             </div>
             <p className="muted small">
-              If the branch is merged into HEAD, it can be deleted safely even if it has not been
-              pushed.
+              {deleteBranchTargets.length === 1
+                ? 'If the branch is merged into HEAD, it can be deleted safely even if it has not been pushed.'
+                : 'Branches merged into HEAD can be deleted safely even if they have not been pushed.'}
             </p>
             <div className="modal-actions">
               <button
                 className="btn"
                 disabled={busy}
-                onClick={() => setDeleteBranchTarget(null)}
+                onClick={() => setDeleteBranchTargets([])}
               >
                 Cancel
               </button>
               <button
                 className="btn danger"
                 disabled={busy}
-                onClick={confirmDeleteBranch}
+                onClick={confirmDeleteBranches}
               >
-                Delete Branch
+                {deleteBranchTargets.length === 1
+                  ? 'Delete Branch'
+                  : `Delete ${countBranches(deleteBranchTargets.length)}`}
               </button>
             </div>
           </div>
