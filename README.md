@@ -35,7 +35,9 @@ credential helpers, and `gitconfig`.
 - **Revert & undo** — revert one or several commits with an option to commit automatically or leave
   the changes staged, or undo the last commit and keep its changes staged
 - **Branches** — the sidebar branch list is selectable; choosing a branch opens its own commit
-  history and commit diffs. Right-click a branch (or use its ••• button) for pin/unpin, check out,
+  history and commit diffs. `Shift`-click or `⌘`-click local branches to select several, then
+  right-click to pin/unpin or delete them together (checked-out branches are never deleted).
+  Right-click a branch (or use its ••• button) for pin/unpin, check out,
   pull/push/force-push-with-lease, rename, merge/delete, create branch/tag/pull request, copy name,
   and worktree actions. Double-click a branch to check it out, or to switch to the worktree where
   it is already checked out. The same context menu opens from the toolbar branch picker; Check Out
@@ -123,7 +125,7 @@ npm run dist
 | `⌘⇧F` / `⌘⇧P` / `⌘⇧U` | Fetch / Pull / Push |
 | `⌘F` | Focus commit search (History and branch views) |
 | `⌘↵` | Commit from the composer |
-| `Shift-click` / `⌘-click` | Select a range / toggle commits in History |
+| `Shift-click` / `⌘-click` | Select a range / toggle commits in History, or local branches in the sidebar |
 
 ## How it works
 

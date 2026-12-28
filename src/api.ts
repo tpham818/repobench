@@ -34,8 +34,8 @@ export const api = {
   branches: (repo: string) => invoke<Branch[]>('repo:branches', repo),
   worktrees: (repo: string) => invoke<Worktree[]>('repo:worktrees', repo),
   pinnedBranches: (repo: string) => invoke<string[]>('repo:pinnedBranches', repo),
-  setBranchPinned: (repo: string, name: string, pinned: boolean) =>
-    invoke<ActionResult>('repo:setBranchPinned', repo, name, pinned),
+  setBranchesPinned: (repo: string, names: string[], pinned: boolean) =>
+    invoke<ActionResult>('repo:setBranchesPinned', repo, names, pinned),
   log: (repo: string, limit = 300, ref = 'HEAD', all = false) =>
     invoke<Commit[]>('repo:log', repo, limit, ref, all),
   tags: (repo: string) => invoke<Tag[]>('repo:tags', repo),
@@ -132,11 +132,12 @@ export const api = {
     invoke<ActionResult>('repo:createPullRequest', repo, name, remote),
   createBranch: (repo: string, name: string) =>
     invoke<ActionResult>('repo:createBranch', repo, name),
-  deleteBranch: (
+  deleteBranches: (
     repo: string,
-    name: string,
+    names: string[],
     options?: { deleteRemote?: boolean; force?: boolean },
-  ) => invoke<ActionResult>('repo:deleteBranch', repo, name, options),
+  ) =>
+    invoke<ActionResult & { deleted: string[] }>('repo:deleteBranches', repo, names, options),
   createTagAt: (repo: string, name: string, ref: string) =>
     invoke<ActionResult>('repo:createTagAt', repo, name, ref),
   deleteTag: (repo: string, name: string) => invoke<ActionResult>('repo:deleteTag', repo, name),

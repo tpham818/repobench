@@ -75,8 +75,10 @@ export function RepoSidebar({
   openWorktreePaths,
   busy,
   selectedBranch,
+  multiSelected,
   onView,
   onSelectBranch,
+  onLocalBranchClick,
   onCheckoutBranch,
   onBranchMenu,
   onRequestCreateBranch,
@@ -101,8 +103,16 @@ export function RepoSidebar({
   openWorktreePaths: string[];
   busy: boolean;
   selectedBranch?: string | null;
+  /** Local branches in a multi-selection; empty when at most one is selected. */
+  multiSelected: string[];
   onView: (view: View) => void;
   onSelectBranch: (branch: Branch) => void;
+  /** `order` is the local branch names as listed, for range selection. */
+  onLocalBranchClick: (
+    branch: Branch,
+    modifiers: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean },
+    order: string[],
+  ) => void;
   onCheckoutBranch: (branch: Branch) => void;
   onBranchMenu: (branch: Branch, anchor: { x: number; y: number }) => void;
   onRequestCreateBranch: () => void;
@@ -133,6 +143,7 @@ export function RepoSidebar({
   const pinnedSet = new Set(pinnedBranches);
   const pinnedLocals = locals.filter((branch) => pinnedSet.has(branch.name));
   const unpinnedLocals = locals.filter((branch) => !pinnedSet.has(branch.name));
+  const localOrder = [...pinnedLocals, ...unpinnedLocals].map((branch) => branch.name);
   const currentBranch = status?.branch ?? null;
   const visibleWorktrees = worktrees.filter((worktree) => !worktree.bare);
 
@@ -165,7 +176,7 @@ export function RepoSidebar({
       : [];
     const worktree = current ? null : worktrees[0] ?? null;
     const extraWorktrees = current ? Math.max(0, worktrees.length - 1) : 0;
-    const selected = selectedBranch === branch.name;
+    const selected = selectedBranch === branch.name || multiSelected.includes(branch.name);
     const title = current
       ? `${branch.name} — currently checked out${
           extraWorktrees > 0
@@ -193,9 +204,11 @@ export function RepoSidebar({
           } ${worktree ? 'in-worktree' : ''}`}
           title={title}
           disabled={busy}
-          onClick={() => onSelectBranch(branch)}
-          onDoubleClick={() => {
+          onClick={(event) => onLocalBranchClick(branch, event, localOrder)}
+          onDoubleClick={(event) => {
             if (busy || current) return;
+            // Quick modified clicks edit the selection; they must not check out.
+            if (event.shiftKey || event.metaKey || event.ctrlKey) return;
             onCheckoutBranch(branch);
           }}
         >

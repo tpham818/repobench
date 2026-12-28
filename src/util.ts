@@ -76,6 +76,10 @@ export function pluralize(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
 
+export function countBranches(n: number): string {
+  return `${n} Branch${n === 1 ? '' : 'es'}`;
+}
+
 export function friendlyDate(input: string): string {
   const date = new Date(input);
   if (Number.isNaN(date.getTime())) return '';

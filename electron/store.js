@@ -161,17 +161,21 @@ function getPinnedBranches(repoPath) {
   return readStore().pinnedBranches[path.resolve(repoPath)] || [];
 }
 
-function setBranchPinned(repoPath, name, pinned) {
-  const trimmed = typeof name === 'string' ? name.trim() : '';
-  if (!repoPath || !trimmed) {
+function setBranchesPinned(repoPath, names, pinned) {
+  const trimmed = (Array.isArray(names) ? names : [])
+    .map((name) => (typeof name === 'string' ? name.trim() : ''))
+    .filter(Boolean);
+  if (!repoPath || trimmed.length === 0) {
     return { ok: false, message: 'A repository and branch name are required.' };
   }
 
   const key = path.resolve(repoPath);
   const data = readStore();
   const current = new Set(data.pinnedBranches[key] || []);
-  if (pinned) current.add(trimmed);
-  else current.delete(trimmed);
+  for (const name of trimmed) {
+    if (pinned) current.add(name);
+    else current.delete(name);
+  }
 
   const pinnedBranches = { ...data.pinnedBranches };
   if (current.size > 0) pinnedBranches[key] = [...current];
@@ -180,7 +184,7 @@ function setBranchPinned(repoPath, name, pinned) {
   writeStore({ ...data, pinnedBranches });
   return {
     ok: true,
-    message: pinned ? `Pinned ${trimmed}` : `Unpinned ${trimmed}`,
+    message: `${pinned ? 'Pinned' : 'Unpinned'} ${trimmed.join(', ')}`,
   };
 }
 
@@ -195,6 +199,6 @@ module.exports = {
   getWindowState,
   setWindowState,
   getPinnedBranches,
-  setBranchPinned,
+  setBranchesPinned,
   isRepoPath,
 };

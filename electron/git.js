@@ -1753,6 +1753,7 @@ async function deleteBranch(repo, name, options = {}) {
   if (!remoteResult.ok) {
     return {
       ok: false,
+      localDeleted: true,
       message: `Local branch deleted, but deleting ${upstream} failed: ${
         remoteResult.stderr || remoteResult.stdout
       }`,
@@ -1760,6 +1761,35 @@ async function deleteBranch(repo, name, options = {}) {
   }
 
   return { ok: true, message: `Deleted ${name} and ${upstream}.` };
+}
+
+/**
+ * Delete several local branches one by one. A branch Git refuses to delete does
+ * not stop the rest; `deleted` lists the local branches that are gone.
+ */
+async function deleteBranches(repo, names, options = {}) {
+  const deleted = [];
+  const failures = [];
+  const remotesHandled = new Set();
+
+  for (const name of names) {
+    // Branches can share an upstream, which can only be deleted once.
+    const upstream = options.deleteRemote ? await branchUpstream(repo, name) : '';
+    const result = await deleteBranch(repo, name, {
+      force: options.force,
+      deleteRemote: Boolean(upstream) && !remotesHandled.has(upstream),
+    });
+    if (result.ok || result.localDeleted) {
+      deleted.push(name);
+      if (upstream) remotesHandled.add(upstream);
+    }
+    if (!result.ok) {
+      const reason = (result.message || result.stderr || '').trim() || 'Could not delete the branch.';
+      failures.push(names.length > 1 ? `${name}: ${reason}` : reason);
+    }
+  }
+
+  return { ok: failures.length === 0, message: failures.join('\n'), deleted };
 }
 
 module.exports = {
@@ -1813,6 +1843,7 @@ module.exports = {
   checkout,
   createBranch,
   deleteBranch,
+  deleteBranches,
   pullBranch,
   pushBranch,
   forcePushBranch,
